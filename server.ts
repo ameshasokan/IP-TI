@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,12 +17,303 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = 3000;
+const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+
+interface RateBucket {
+  count: number;
+  resetAt: number;
+}
+
+interface RateCheckResult {
+  allowed: boolean;
+  limit: number;
+  remaining: number;
+  resetSec: number;
+  retryAfterSec: number;
+}
+
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, RateBucket>();
+  return (key: string): RateCheckResult => {
+    const now = Date.now();
+    if (buckets.size > 2000) {
+      for (const [k, b] of buckets.entries()) {
+        if (b.resetAt <= now) buckets.delete(k);
+      }
+    }
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      const resetAt = now + windowMs;
+      buckets.set(key, { count: 1, resetAt });
+      return {
+        allowed: true,
+        limit: maxRequests,
+        remaining: Math.max(0, maxRequests - 1),
+        resetSec: Math.ceil(windowMs / 1000),
+        retryAfterSec: 0,
+      };
+    }
+    const resetSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+    if (existing.count >= maxRequests) {
+      return {
+        allowed: false,
+        limit: maxRequests,
+        remaining: 0,
+        resetSec,
+        retryAfterSec: resetSec,
+      };
+    }
+    existing.count += 1;
+    return {
+      allowed: true,
+      limit: maxRequests,
+      remaining: Math.max(0, maxRequests - existing.count),
+      resetSec,
+      retryAfterSec: 0,
+    };
+  };
+}
+
+function applyRateHeaders(res: Response, rate: RateCheckResult): void {
+  res.setHeader('RateLimit-Limit', String(rate.limit));
+  res.setHeader('RateLimit-Remaining', String(rate.remaining));
+  res.setHeader('RateLimit-Reset', String(rate.resetSec));
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', String(rate.retryAfterSec));
+  }
+}
+
+function getClientRateKey(req: Request): string {
+  // Rely on Express trust proxy parsing (`req.ip`) instead of trusting raw X-Forwarded-For[0]
+  const raw = req.ip || req.socket.remoteAddress || 'unknown';
+  return raw.replace(/^::ffff:/, '') || 'unknown';
+}
+
+function getRequestHost(req: Request): string | null {
+  const forwardedHost = req.headers['x-forwarded-host'];
+  if (typeof forwardedHost === 'string' && forwardedHost.trim()) {
+    return forwardedHost.split(',')[0].trim().toLowerCase();
+  }
+  const host = req.headers.host;
+  return typeof host === 'string' && host.trim() ? host.trim().toLowerCase() : null;
+}
+
+function isAllowedOrigin(origin: string, req: Request): boolean {
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'http:' && parsedOrigin.protocol !== 'https:') {
+      return false;
+    }
+    const reqHost = getRequestHost(req);
+    if (reqHost && parsedOrigin.host.toLowerCase() === reqHost) {
+      return true;
+    }
+    const appUrl = process.env.APP_URL?.trim();
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).origin === parsedOrigin.origin) {
+          return true;
+        }
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isSameOriginMutation(req: Request): boolean {
+  const secFetchSite = req.headers['sec-fetch-site'];
+  if (
+    typeof secFetchSite === 'string' &&
+    !['same-origin', 'same-site', 'none'].includes(secFetchSite.toLowerCase())
+  ) {
+    return false;
+  }
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string') {
+    if (!isAllowedOrigin(origin, req)) {
+      return false;
+    }
+  } else {
+    const referer = req.headers.referer;
+    if (typeof referer === 'string') {
+      if (!isAllowedOrigin(referer, req)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+
+  const requestedWith = req.headers['x-requested-with'];
+  if (typeof requestedWith !== 'string' || !requestedWith.trim()) {
+    return false;
+  }
+
+  return true;
+}
+
+const BLOCKED_PATH_PREFIXES = [
+  '/@fs/',
+  '/server/',
+  '/.git',
+  '/.aistudio',
+  '/.vscode',
+];
+
+const BLOCKED_EXACT_PATHS = new Set([
+  '/server',
+  '/server.ts',
+  '/server.js',
+  '/package.json',
+  '/package-lock.json',
+  '/bun.lock',
+  '/bun.lockb',
+  '/yarn.lock',
+  '/pnpm-lock.yaml',
+  '/tsconfig.json',
+  '/vite.config.ts',
+  '/vite.config.js',
+  '/metadata.json',
+  '/firebase-applet-config.json',
+  '/firebase-blueprint.json',
+  '/firestore.rules',
+  '/walkthrough.md',
+  '/readme.md',
+]);
+
+function isBlockedDevOrSensitivePath(rawPath: string): boolean {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return true;
+  }
+
+  const normalized = path.posix.normalize(decoded.replace(/\\/g, '/')).toLowerCase();
+
+  if (normalized.includes('\0')) return true;
+  if (BLOCKED_EXACT_PATHS.has(normalized)) return true;
+  if (BLOCKED_PATH_PREFIXES.some((prefix) => normalized.startsWith(prefix))) return true;
+
+  // Block dotfiles/dotdirs anywhere (except standard /.well-known/)
+  const segments = normalized.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg.startsWith('.') && seg !== '.well-known') {
+      return true;
+    }
+  }
+
+  if (/\.(env|pem|key|crt|log|lock|lockb)$/i.test(normalized)) {
+    return true;
+  }
+
+  return false;
+}
 
 async function startServer() {
   const app = express();
+  const lookupRateLimit = createRateLimiter(60, 60_000);
+  const refreshRateLimit = createRateLimiter(15, 60_000);
+  const myIpRateLimit = createRateLimiter(30, 60_000);
+  const usageRateLimit = createRateLimiter(60, 60_000);
+  const usageProbeRateLimit = createRateLimiter(6, 60_000);
+  const resetRateLimit = createRateLimiter(10, 60_000);
+  const apiFallbackRateLimit = createRateLimiter(120, 60_000);
+
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '16kb' }));
+
+  // Comprehensive HTTP security headers + CSP (compatible with AI Studio preview iframe)
+  app.use((req, res, next) => {
+    const scriptSrc = IS_PRODUCTION ? "'self'" : "'self' 'unsafe-inline'";
+    const csp = [
+      "default-src 'self'",
+      `script-src ${scriptSrc}`,
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' https://fonts.gstatic.com data:",
+      "img-src 'self' data: blob:",
+      "connect-src 'self' https://api.ipify.org https://ipinfo.io https://ipwho.is",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+      "frame-ancestors 'self' https://aistudio.google.com https://*.aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.run.app",
+    ].join('; ');
+
+    res.setHeader('Content-Security-Policy', csp);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'geolocation=(), camera=(), microphone=(), payment=(), usb=(), interest-cohort=()'
+    );
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Origin-Agent-Cluster', '?1');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
+    res.setHeader('X-Download-Options', 'noopen');
+
+    if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
+    if (req.path.startsWith('/api')) {
+      res.setHeader('Cache-Control', 'no-store, max-age=0');
+    }
+    next();
+  });
+
+  // Block sensitive repository files, server code, dotfiles, and cross-origin dev script inclusion
+  app.use((req, res, next) => {
+    if (isBlockedDevOrSensitivePath(req.path)) {
+      return res.status(403).type('text/plain').send('Forbidden');
+    }
+
+    const secFetchSite = req.headers['sec-fetch-site'];
+    const secFetchDest = req.headers['sec-fetch-dest'];
+    if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
+      if (
+        (typeof secFetchDest === 'string' && secFetchDest.toLowerCase() === 'script') ||
+        req.path.startsWith('/@vite') ||
+        req.path.startsWith('/src/') ||
+        req.path.startsWith('/node_modules/')
+      ) {
+        return res.status(403).type('text/plain').send('Cross-origin script access denied');
+      }
+    }
+    next();
+  });
+
+  // Strict same-origin CORS guard for /api/* (never wildcard '*')
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Vary', 'Origin');
+    const origin = req.headers.origin;
+    if (typeof origin === 'string') {
+      if (!isAllowedOrigin(origin, req)) {
+        return res.status(403).json({ error: 'Cross-origin API access is not allowed.' });
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-Requested-With');
+      res.setHeader('Access-Control-Max-Age', '600');
+    }
+
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (typeof secFetchSite === 'string' && secFetchSite.toLowerCase() === 'cross-site') {
+      return res.status(403).json({ error: 'Cross-site API requests are not allowed.' });
+    }
+
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
 
   // Health endpoint
   app.get('/api/health', (_req, res) => {
@@ -31,13 +322,14 @@ async function startServer() {
 
   // Detect caller's public IP safely
   app.get('/api/my-ip', async (req, res) => {
-    try {
-      const forwarded = req.headers['x-forwarded-for'];
-      const candidateRaw =
-        typeof forwarded === 'string'
-          ? forwarded.split(',')[0].trim()
-          : req.socket.remoteAddress ?? '';
+    const rate = myIpRateLimit(getClientRateKey(req));
+    applyRateHeaders(res, rate);
+    if (!rate.allowed) {
+      return res.status(429).json({ error: 'Too many IP detection requests. Try again shortly.' });
+    }
 
+    try {
+      const candidateRaw = req.ip || req.socket.remoteAddress || '';
       const cleaned = candidateRaw.replace(/^::ffff:/, '');
       if (net.isIP(cleaned) && !classifyReservedIp(cleaned).isReserved) {
         return res.json({ ip: cleaned });
@@ -46,7 +338,7 @@ async function startServer() {
       // Fallback when running behind local loopback / private proxy
       const ext = await fetch('https://ipwho.is/', {
         signal: AbortSignal.timeout(4500),
-        headers: { 'User-Agent': 'MeridianTI-Workbench/1.0' },
+        headers: { 'User-Agent': 'MY-TI-Workbench/1.0' },
       });
       if (ext.ok) {
         const json = (await ext.json()) as { ip?: string; success?: boolean };
@@ -63,11 +355,33 @@ async function startServer() {
 
   // Main Threat Intelligence lookup route
   app.get('/api/lookup', async (req, res) => {
+    const clientKey = getClientRateKey(req);
+    const rate = lookupRateLimit(clientKey);
+    applyRateHeaders(res, rate);
+    if (!rate.allowed) {
+      return res
+        .status(429)
+        .json({ error: 'Too many lookup requests. Please wait a moment and try again.' });
+    }
+
     const rawTarget = typeof req.query.target === 'string' ? req.query.target : '';
     const refresh = req.query.refresh === 'true' || req.query.refresh === '1';
 
+    if (refresh) {
+      const refreshRate = refreshRateLimit(clientKey);
+      if (!refreshRate.allowed) {
+        applyRateHeaders(res, refreshRate);
+        return res
+          .status(429)
+          .json({ error: 'Too many cache-bypass refresh requests. Please wait a moment.' });
+      }
+    }
+
     if (!rawTarget.trim()) {
       return res.status(400).json({ error: 'Please provide an IP address or domain hostname.' });
+    }
+    if (rawTarget.length > 512) {
+      return res.status(400).json({ error: 'Target input exceeds maximum allowed length.' });
     }
 
     try {
@@ -82,7 +396,17 @@ async function startServer() {
 
   // API Usage & live upstream quota endpoint
   app.get('/api/usage', async (req, res) => {
+    const clientKey = getClientRateKey(req);
     const shouldProbe = req.query.probe === '1' || req.query.probe === 'true';
+
+    const rate = shouldProbe ? usageProbeRateLimit(clientKey) : usageRateLimit(clientKey);
+    applyRateHeaders(res, rate);
+    if (!rate.allowed) {
+      return res
+        .status(429)
+        .json({ error: 'Too many usage requests. Please wait a moment and try again.' });
+    }
+
     try {
       if (shouldProbe) {
         await probeLiveProviderQuotas();
@@ -94,7 +418,15 @@ async function startServer() {
     }
   });
 
-  app.post('/api/usage/reset', async (_req, res) => {
+  app.post('/api/usage/reset', async (req, res) => {
+    if (!isSameOriginMutation(req)) {
+      return res.status(403).json({ error: 'Cross-site usage reset requests are not allowed.' });
+    }
+    const rate = resetRateLimit(getClientRateKey(req));
+    applyRateHeaders(res, rate);
+    if (!rate.allowed) {
+      return res.status(429).json({ error: 'Too many reset requests. Try again shortly.' });
+    }
     try {
       await resetUsageCounters();
       const snapshot = await getApiUsageSnapshot(getActiveCacheEntryCount());
@@ -105,12 +437,17 @@ async function startServer() {
   });
 
   // Never let unmatched /api/* routes fall through to SPA HTML
-  app.use('/api', (_req, res) => {
+  app.use('/api', (req, res) => {
+    const rate = apiFallbackRateLimit(getClientRateKey(req));
+    applyRateHeaders(res, rate);
+    if (!rate.allowed) {
+      return res.status(429).json({ error: 'Too many API requests.' });
+    }
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   // Mount Vite middleware in development or static dist in production
-  if (process.env.NODE_ENV !== 'production') {
+  if (!IS_PRODUCTION) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -119,14 +456,22 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { dotfiles: 'deny' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
+  // Prevent Express default error handler from leaking stack traces or filesystem paths
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof SyntaxError && 'status' in err) {
+      return res.status(400).json({ error: 'Invalid JSON request payload.' });
+    }
+    return res.status(500).json({ error: 'Internal server error.' });
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Meridian TI server listening on http://0.0.0.0:${PORT}`);
+    console.log(`MY - TI server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

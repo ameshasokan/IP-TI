@@ -68,14 +68,14 @@ export function ThreatReportsPanel({
         />
       )}
 
-      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+      <div>
         <h2
           id="section-threat-reports"
           className="text-base font-semibold tracking-tight text-slate-900 dark:text-zinc-100"
         >
           Threat Intelligence Reports &amp; Blocklist Evidence
         </h2>
-        <p className="text-xs text-slate-500 dark:text-zinc-400">
+        <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
           Detailed telemetry from Pulsedive, GreyNoise, active C2 feeds, DNSBLs, and AlienVault OTX
         </p>
       </div>

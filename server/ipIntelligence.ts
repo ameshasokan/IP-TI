@@ -3,6 +3,7 @@ import net from 'node:net';
 import type {
   CommunityFeedHit,
   DnsblCheck,
+  DomainWhoisInfo,
   GeolocationInfo,
   GreyNoiseReport,
   IpIntelligenceReport,
@@ -22,12 +23,32 @@ import type {
 } from '../src/types/threatIntel.ts';
 import { queryAdditionalProviders } from './providers.ts';
 import { checkLocalThreatFeeds } from './threatFeeds.ts';
-import { recordLookupEvent, recordProviderCall } from './apiUsage.ts';
+import {
+  getProviderCooldown,
+  recordLookupEvent,
+  recordProviderCall,
+  setProviderCooldown,
+} from './apiUsage.ts';
 
 const USER_AGENT = 'MY-TI-Workbench/1.0';
 const FETCH_TIMEOUT_MS = 6500;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
+
+function sanitizeHttpsUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 interface CacheEntry {
   report: IpIntelligenceReport;
@@ -218,17 +239,43 @@ export async function resolveTargetInput(rawInput: string): Promise<{
   ipVersion: 4 | 6;
   resolvedFromHostname: string | null;
 }> {
-  const cleaned = rawInput.trim().replace(/^https?:\/\//i, '').split('/')[0].trim();
-  if (!cleaned || cleaned.length > 253) {
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u001F\u007F\s@?#]/.test(trimmed)) {
+    throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
+  }
+
+  let candidate = trimmed;
+  if (/^https?:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.username || parsed.password || parsed.port) {
+        throw new Error('Provide an IP address or hostname without credentials or port.');
+      }
+      candidate = parsed.hostname;
+    } catch (err) {
+      if (err instanceof Error && /without credentials/i.test(err.message)) {
+        throw err;
+      }
+      throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
+    }
+  } else {
+    candidate = candidate.split('/')[0].trim();
+  }
+
+  if (!candidate || candidate.length > 253 || candidate.includes('%')) {
     throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
   }
 
   const unwrapped =
-    cleaned.startsWith('[') && cleaned.endsWith(']') ? cleaned.slice(1, -1) : cleaned;
+    candidate.startsWith('[') && candidate.endsWith(']') ? candidate.slice(1, -1) : candidate;
 
   const ipVer = net.isIP(unwrapped);
   if (ipVer === 4 || ipVer === 6) {
     return { ip: unwrapped, ipVersion: ipVer, resolvedFromHostname: null };
+  }
+
+  if (unwrapped.toLowerCase() === 'localhost') {
+    return { ip: '127.0.0.1', ipVersion: 4, resolvedFromHostname: 'localhost' };
   }
 
   if (!HOSTNAME_REGEX.test(unwrapped)) {
@@ -238,12 +285,29 @@ export async function resolveTargetInput(rawInput: string): Promise<{
   }
 
   try {
-    const resolved = await dns.lookup(unwrapped, { verbatim: false });
-    const family = resolved.family === 6 ? 6 : 4;
-    return { ip: resolved.address, ipVersion: family, resolvedFromHostname: unwrapped };
+    const records = await dns.lookup(unwrapped, { all: true, verbatim: false });
+    if (!Array.isArray(records) || records.length === 0) {
+      throw new Error('No DNS records returned');
+    }
+    // If any resolved address is private/reserved (e.g. DNS rebinding / localhost alias), handle safely as reserved
+    const reservedRecord = records.find((r) => classifyReservedIp(r.address).isReserved);
+    const chosen = reservedRecord ?? records[0];
+    const family = chosen.family === 6 ? 6 : 4;
+    return { ip: chosen.address, ipVersion: family, resolvedFromHostname: unwrapped };
   } catch {
     throw new Error(`Could not resolve hostname "${unwrapped}" to an IP address.`);
   }
+}
+
+function parseRetryAfterMs(headers: Headers): number {
+  const retryAfter = headers.get('retry-after');
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(300_000, Math.max(15_000, secs * 1000));
+    }
+  }
+  return 60_000;
 }
 
 async function fetchJsonSafe<T>(
@@ -254,7 +318,13 @@ async function fetchJsonSafe<T>(
   ok: boolean;
   status: number;
   data: T | null;
+  skippedByCooldown?: boolean;
 }> {
+  const activeCooldown = getProviderCooldown(providerId);
+  if (activeCooldown) {
+    return { ok: false, status: activeCooldown.status, data: null, skippedByCooldown: true };
+  }
+
   const startedAt = Date.now();
   try {
     const res = await fetch(url, {
@@ -274,10 +344,34 @@ async function fetchJsonSafe<T>(
       parsed = null;
     }
 
-    // 404 is a normal "not observed" response for Shodan InternetDB & GreyNoise Community
+    const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    let errorMessage: string | null = null;
+    if (!res.ok) {
+      if (typeof obj?.error === 'string') {
+        errorMessage = obj.error;
+      } else if (typeof obj?.message === 'string') {
+        errorMessage = obj.message;
+      }
+    }
+
+    // 404 is a normal "not observed / not indexed" response for Shodan & GreyNoise Community
     const effectiveOk =
       res.ok ||
-      ((providerId === 'shodan_idb' || providerId === 'greynoise') && res.status === 404);
+      ((providerId === 'shodan_idb' || providerId === 'shodan_api' || providerId === 'greynoise') &&
+        res.status === 404);
+
+    if (effectiveOk && res.status === 404) {
+      errorMessage = null;
+    }
+
+    if (res.status === 429) {
+      setProviderCooldown(
+        providerId,
+        parseRetryAfterMs(res.headers),
+        'Rate limited (HTTP 429)',
+        429
+      );
+    }
 
     recordProviderCall({
       providerId,
@@ -285,6 +379,7 @@ async function fetchJsonSafe<T>(
       status: res.status,
       latencyMs,
       headers: res.headers,
+      errorMessage,
     });
 
     return { ok: res.ok, status: res.status, data: parsed };
@@ -398,12 +493,42 @@ async function queryDnsbl(ip: string, ipVersion: 4 | 6): Promise<DnsblCheck[]> {
   );
 }
 
-function extractRdapDetails(rdap: Record<string, unknown> | null) {
+function formatVcardAddress(field: unknown): string | null {
+  if (!Array.isArray(field)) return null;
+  const params = field[1] as Record<string, unknown> | undefined;
+  if (params && typeof params.label === 'string' && params.label.trim()) {
+    return params.label
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (Array.isArray(field[3])) {
+    const parts = (field[3] as Array<unknown>)
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      .map((p) => p.trim());
+    if (parts.length > 0) return parts.join(', ');
+  }
+  return null;
+}
+
+function extractRdapDetails(rdap: Record<string, unknown> | null, ip: string) {
+  const defaultUrl = `https://rdap.arin.net/registry/ip/${encodeURIComponent(ip)}`;
   if (!rdap) {
     return {
       rir: null,
+      whoisServer: null,
       handle: null,
+      parentHandle: null,
       name: null,
+      type: null,
+      country: null,
+      org: null,
+      address: null,
+      registeredAt: null,
+      updatedAt: null,
+      remarks: [] as string[],
+      url: defaultUrl,
       range: null,
       cidrs: [] as string[],
       status: [] as string[],
@@ -412,7 +537,10 @@ function extractRdapDetails(rdap: Record<string, unknown> | null) {
   }
 
   const handle = typeof rdap.handle === 'string' ? rdap.handle : null;
+  const parentHandle = typeof rdap.parentHandle === 'string' ? rdap.parentHandle : null;
   const name = typeof rdap.name === 'string' ? rdap.name : null;
+  const type = typeof rdap.type === 'string' ? rdap.type : null;
+  const country = typeof rdap.country === 'string' ? rdap.country : null;
   const start = typeof rdap.startAddress === 'string' ? rdap.startAddress : null;
   const end = typeof rdap.endAddress === 'string' ? rdap.endAddress : null;
   const range = start && end ? `${start} – ${end}` : null;
@@ -432,34 +560,486 @@ function extractRdapDetails(rdap: Record<string, unknown> | null) {
     ? rdap.status.filter((s): s is string => typeof s === 'string')
     : [];
 
+  const port43Raw = typeof rdap.port43 === 'string' && rdap.port43.trim() ? rdap.port43.trim() : null;
+  const port43 = (port43Raw ?? '').toLowerCase();
   let rir: string | null = null;
-  const port43 = typeof rdap.port43 === 'string' ? rdap.port43.toLowerCase() : '';
   if (port43.includes('arin')) rir = 'ARIN';
   else if (port43.includes('ripe')) rir = 'RIPE NCC';
   else if (port43.includes('apnic')) rir = 'APNIC';
   else if (port43.includes('lacnic')) rir = 'LACNIC';
   else if (port43.includes('afrinic')) rir = 'AFRINIC';
 
-  let abuseEmail: string | null = null;
-  const walkEntities = (entities: unknown) => {
-    if (!Array.isArray(entities) || abuseEmail) return;
-    for (const ent of entities as Array<Record<string, unknown>>) {
-      const roles = Array.isArray(ent.roles) ? ent.roles : [];
-      const vcard = ent.vcardArray;
-      if (roles.includes('abuse') && Array.isArray(vcard) && Array.isArray(vcard[1])) {
-        for (const field of vcard[1] as Array<unknown>) {
-          if (Array.isArray(field) && field[0] === 'email' && typeof field[3] === 'string') {
-            abuseEmail = field[3];
-            return;
+  let registeredAt: string | null = null;
+  let updatedAt: string | null = null;
+  if (Array.isArray(rdap.events)) {
+    for (const ev of rdap.events as Array<Record<string, unknown>>) {
+      const action = typeof ev.eventAction === 'string' ? ev.eventAction.toLowerCase() : '';
+      const date = typeof ev.eventDate === 'string' ? ev.eventDate : null;
+      if (!date) continue;
+      if (action === 'registration' && !registeredAt) registeredAt = date;
+      if ((action === 'last changed' || action === 'last update') && !updatedAt) updatedAt = date;
+    }
+  }
+
+  const remarks: string[] = [];
+  if (Array.isArray(rdap.remarks)) {
+    for (const rem of rdap.remarks as Array<Record<string, unknown>>) {
+      if (Array.isArray(rem.description)) {
+        for (const line of rem.description) {
+          if (
+            typeof line === 'string' &&
+            line.trim() &&
+            !/^geofeed\s/i.test(line.trim()) &&
+            line.trim().length <= 200
+          ) {
+            remarks.push(line.trim());
           }
         }
       }
+    }
+  }
+
+  let rdapUrl: string | null = defaultUrl;
+  if (Array.isArray(rdap.links)) {
+    const selfLink = (rdap.links as Array<Record<string, unknown>>).find(
+      (l) => l.rel === 'self' && sanitizeHttpsUrl(l.href) !== null
+    );
+    if (selfLink) {
+      rdapUrl = sanitizeHttpsUrl(selfLink.href) ?? defaultUrl;
+    }
+  }
+
+  let abuseEmail: string | null = null;
+  let orgName: string | null = null;
+  let orgFallback: string | null = null;
+  let orgAddress: string | null = null;
+
+  const walkEntities = (entities: unknown) => {
+    if (!Array.isArray(entities)) return;
+    for (const ent of entities as Array<Record<string, unknown>>) {
+      const roles = Array.isArray(ent.roles)
+        ? ent.roles.filter((r): r is string => typeof r === 'string')
+        : [];
+      const vcard = ent.vcardArray;
+      const fields = Array.isArray(vcard) && Array.isArray(vcard[1]) ? (vcard[1] as Array<unknown>) : [];
+
+      let fn: string | null = null;
+      let kind: string | null = null;
+      let adr: string | null = null;
+
+      for (const field of fields) {
+        if (!Array.isArray(field)) continue;
+        if (field[0] === 'fn' && typeof field[3] === 'string' && field[3].trim()) {
+          fn = field[3].trim();
+        } else if (field[0] === 'kind' && typeof field[3] === 'string') {
+          kind = field[3].trim().toLowerCase();
+        } else if (field[0] === 'adr' && !adr) {
+          adr = formatVcardAddress(field);
+        } else if (field[0] === 'email' && typeof field[3] === 'string' && !abuseEmail) {
+          const emailParams = field[1] as Record<string, unknown> | undefined;
+          const isAbuseTyped =
+            typeof emailParams?.type === 'string' && emailParams.type.toLowerCase() === 'abuse';
+          if (roles.includes('abuse') || isAbuseTyped) {
+            abuseEmail = field[3].trim();
+          }
+        }
+      }
+
+      if (roles.includes('registrant') && fn) {
+        if (kind === 'org' && !orgName) {
+          orgName = fn;
+          if (adr) orgAddress = adr;
+        } else if (!orgFallback) {
+          orgFallback = fn;
+          if (adr && !orgAddress) orgAddress = adr;
+        }
+      }
+
       if (ent.entities) walkEntities(ent.entities);
     }
   };
   walkEntities(rdap.entities);
 
-  return { rir, handle, name, range, cidrs, status, abuseEmail };
+  return {
+    rir,
+    whoisServer: port43Raw,
+    handle,
+    parentHandle,
+    name,
+    type,
+    country,
+    org: orgName ?? orgFallback,
+    address: orgAddress,
+    registeredAt,
+    updatedAt,
+    remarks: Array.from(new Set(remarks)).slice(0, 4),
+    url: rdapUrl,
+    range,
+    cidrs,
+    status,
+    abuseEmail,
+  };
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function cleanWhoisHtmlFragment(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<img[^>]*>/gi, '[protected]')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+  );
+}
+
+interface WhoisComIpParsed {
+  ok: boolean;
+  whoisComUrl: string;
+  rawRecord: string | null;
+  descr: string[];
+  maintainer: string | null;
+  techContacts: string[];
+  geofeedUrl: string | null;
+  rir: string | null;
+  whoisServer: string | null;
+  range: string | null;
+  cidrs: string[];
+  name: string | null;
+  handle: string | null;
+  parentHandle: string | null;
+  type: string | null;
+  country: string | null;
+  org: string | null;
+  address: string | null;
+  registeredAt: string | null;
+  updatedAt: string | null;
+}
+
+async function fetchWhoisComIp(ip: string): Promise<WhoisComIpParsed> {
+  const whoisComUrl = `https://www.whois.com/whois/${encodeURIComponent(ip)}`;
+  const startedAt = Date.now();
+  const empty: WhoisComIpParsed = {
+    ok: false,
+    whoisComUrl,
+    rawRecord: null,
+    descr: [],
+    maintainer: null,
+    techContacts: [],
+    geofeedUrl: null,
+    rir: null,
+    whoisServer: null,
+    range: null,
+    cidrs: [],
+    name: null,
+    handle: null,
+    parentHandle: null,
+    type: null,
+    country: null,
+    org: null,
+    address: null,
+    registeredAt: null,
+    updatedAt: null,
+  };
+
+  try {
+    const res = await fetch(whoisComUrl, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; IP-TI/1.0)',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+    const latencyMs = Date.now() - startedAt;
+    const html = await res.text();
+    const match =
+      /<pre[^>]*id="registryData"[^>]*>([\s\S]*?)<\/pre>/i.exec(html) ??
+      /<pre[^>]*class="df-raw"[^>]*>([\s\S]*?)<\/pre>/i.exec(html);
+
+    const rawText = match ? cleanWhoisHtmlFragment(match[1]).trim() : '';
+    const ok = res.ok && rawText.length > 40;
+
+    recordProviderCall({
+      providerId: 'whois_com',
+      ok,
+      status: res.status,
+      latencyMs,
+      headers: res.headers,
+    });
+
+    if (!ok) return empty;
+
+    const lines = rawText.split(/\r?\n/);
+    const descr: string[] = [];
+    const techContacts: string[] = [];
+    const addressLines: string[] = [];
+    const cidrs: string[] = [];
+    let maintainer: string | null = null;
+    let geofeedUrl: string | null = null;
+    let rir: string | null = null;
+    let whoisServer: string | null = null;
+    let range: string | null = null;
+    let name: string | null = null;
+    let handle: string | null = null;
+    let parentHandle: string | null = null;
+    let type: string | null = null;
+    let country: string | null = null;
+    let org: string | null = null;
+    let registeredAt: string | null = null;
+    let updatedAt: string | null = null;
+    let arinStreet: string | null = null;
+    let arinCity: string | null = null;
+    let arinState: string | null = null;
+    let arinPostal: string | null = null;
+    let arinCountry: string | null = null;
+
+    const lowerRaw = rawText.toLowerCase();
+    if (lowerRaw.includes('arin')) {
+      rir = 'ARIN';
+      whoisServer = 'whois.arin.net';
+    } else if (lowerRaw.includes('ripe')) {
+      rir = 'RIPE NCC';
+      whoisServer = 'whois.ripe.net';
+    } else if (lowerRaw.includes('apnic')) {
+      rir = 'APNIC';
+      whoisServer = 'whois.apnic.net';
+    } else if (lowerRaw.includes('lacnic')) {
+      rir = 'LACNIC';
+      whoisServer = 'whois.lacnic.net';
+    } else if (lowerRaw.includes('afrinic')) {
+      rir = 'AFRINIC';
+      whoisServer = 'whois.afrinic.net';
+    }
+
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('%') || trimmed.startsWith('#')) continue;
+      const kv = /^([a-zA-Z0-9_-]+):\s*(.+)$/.exec(trimmed);
+      if (!kv) continue;
+      const key = kv[1].toLowerCase();
+      const val = kv[2].trim();
+      if (!val) continue;
+
+      if (key === 'geofeed' && !geofeedUrl) {
+        geofeedUrl = sanitizeHttpsUrl(val);
+      } else if (key === 'comment') {
+        const gf = /\bGeofeed\s+(https:\/\/\S+)/i.exec(val);
+        if (gf && !geofeedUrl) {
+          geofeedUrl = sanitizeHttpsUrl(gf[1]);
+        } else if (!/^geofeed\b/i.test(val) && val.length <= 200) {
+          descr.push(val);
+        }
+      } else if (key === 'descr' && val.length <= 200) {
+        descr.push(val);
+      } else if ((key === 'mnt-by' || key === 'orgid') && !maintainer) {
+        maintainer = val;
+      } else if (
+        key === 'admin-c' ||
+        key === 'tech-c' ||
+        key === 'abuse-c' ||
+        key === 'orgtechhandle' ||
+        key === 'orgabusehandle' ||
+        key === 'orgtechphone' ||
+        key === 'orgabusephone'
+      ) {
+        if (!val.includes('[protected]')) techContacts.push(val);
+      } else if ((key === 'inetnum' || key === 'netrange') && !range) {
+        range = val.replace(/\s+-\s+/, ' – ');
+      } else if (key === 'cidr') {
+        for (const item of val.split(/[\s,]+/)) {
+          if (item.includes('/')) cidrs.push(item);
+        }
+      } else if ((key === 'netname') && !name) {
+        name = val;
+      } else if (key === 'nethandle' && !handle) {
+        handle = val;
+      } else if (key === 'parent' && !parentHandle) {
+        parentHandle = val;
+      } else if ((key === 'status' || key === 'nettype') && !type) {
+        type = val;
+      } else if (key === 'country' && !country) {
+        country = val;
+        if (!arinCountry) arinCountry = val;
+      } else if ((key === 'org-name' || key === 'orgname' || key === 'organization') && !org) {
+        org = val;
+      } else if ((key === 'created' || key === 'regdate') && !registeredAt) {
+        registeredAt = val;
+      } else if ((key === 'last-modified' || key === 'updated') && !updatedAt) {
+        updatedAt = val;
+      } else if (key === 'address') {
+        if (kv[1] === 'Address' && !arinStreet) {
+          arinStreet = val;
+        } else if (addressLines.length < 5) {
+          addressLines.push(val);
+        }
+      } else if (key === 'city' && !arinCity) {
+        arinCity = val;
+      } else if (key === 'stateprov' && !arinState) {
+        arinState = val;
+      } else if (key === 'postalcode' && !arinPostal) {
+        arinPostal = val;
+      }
+    }
+
+    const arinAddr = [arinStreet, arinCity, arinState, arinPostal, arinCountry]
+      .filter(Boolean)
+      .join(', ');
+    const address =
+      addressLines.length > 0 ? addressLines.join(', ') : arinAddr || null;
+
+    return {
+      ok: true,
+      whoisComUrl,
+      rawRecord: rawText.slice(0, 8000),
+      descr: Array.from(new Set(descr)).slice(0, 4),
+      maintainer,
+      techContacts: Array.from(new Set(techContacts)).slice(0, 6),
+      geofeedUrl,
+      rir,
+      whoisServer,
+      range,
+      cidrs: Array.from(new Set(cidrs)).slice(0, 6),
+      name,
+      handle,
+      parentHandle,
+      type,
+      country,
+      org,
+      address,
+      registeredAt,
+      updatedAt,
+    };
+  } catch {
+    recordProviderCall({
+      providerId: 'whois_com',
+      ok: false,
+      status: 0,
+      latencyMs: Date.now() - startedAt,
+      errorMessage: 'Request timed out or failed',
+    });
+    return empty;
+  }
+}
+
+async function fetchWhoisComDomain(hostname: string): Promise<DomainWhoisInfo | null> {
+  const whoisComUrl = `https://www.whois.com/whois/${encodeURIComponent(hostname)}`;
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(whoisComUrl, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; IP-TI/1.0)',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+    const latencyMs = Date.now() - startedAt;
+    const html = await res.text();
+    const blocks = html.split(/<div class="df-block">/i).slice(1);
+    const kv = new Map<string, string>();
+    let registrantState: string | null = null;
+    let registrantCountry: string | null = null;
+
+    for (const block of blocks) {
+      const heading = ((/<div class="df-heading">([\s\S]*?)<\/div>/i.exec(block) ?? [])[1] ?? '')
+        .replace(/<[^>]+>/g, '')
+        .trim()
+        .toLowerCase();
+      const rows = [
+        ...block.matchAll(
+          /<div class="df-label">([\s\S]*?)<\/div>\s*<div class="df-value">([\s\S]*?)<\/div>/gi
+        ),
+      ];
+      for (const r of rows) {
+        const label = decodeHtmlEntities(r[1].replace(/<[^>]+>/g, ''))
+          .replace(/:$/, '')
+          .trim()
+          .toLowerCase();
+        const value = decodeHtmlEntities(
+          r[2]
+            .replace(/<img[^>]*>/gi, '[protected]')
+            .replace(/<br\s*\/?>/gi, ', ')
+            .replace(/<[^>]+>/g, ' ')
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!value) continue;
+        if (heading.includes('registrant') && label === 'state') {
+          registrantState = value;
+        } else if (heading.includes('registrant') && label === 'country') {
+          registrantCountry = value;
+        } else if (!kv.has(label)) {
+          kv.set(label, value);
+        }
+      }
+    }
+
+    const domain = kv.get('domain') ?? null;
+    const registrar = kv.get('registrar') ?? null;
+    const registeredOn = kv.get('registered on') ?? null;
+    const ok = res.ok && Boolean(domain && (registrar || registeredOn));
+
+    recordProviderCall({
+      providerId: 'whois_com',
+      ok,
+      status: res.status,
+      latencyMs,
+      headers: res.headers,
+    });
+
+    if (!ok || !domain) return null;
+
+    const status = (kv.get('status') ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+    const nameServers = Array.from(
+      new Set(
+        (kv.get('name servers') ?? '')
+          .split(/[\s,]+/)
+          .map((ns) => ns.trim().toLowerCase())
+          .filter((ns) => ns.includes('.'))
+      )
+    ).slice(0, 8);
+
+    const rawAbuseEmail = kv.get('abuse email') ?? null;
+    const abuseEmail =
+      rawAbuseEmail && rawAbuseEmail.includes('@') && !rawAbuseEmail.includes('[protected]')
+        ? rawAbuseEmail
+        : null;
+
+    return {
+      domain,
+      whoisComUrl: `https://www.whois.com/whois/${encodeURIComponent(domain)}`,
+      registrar,
+      ianaId: kv.get('iana id') ?? null,
+      registeredOn,
+      expiresOn: kv.get('expires on') ?? null,
+      updatedOn: kv.get('updated on') ?? null,
+      status,
+      nameServers,
+      abuseEmail,
+      abusePhone: kv.get('abuse phone') ?? null,
+      registrantState,
+      registrantCountry,
+    };
+  } catch {
+    recordProviderCall({
+      providerId: 'whois_com',
+      ok: false,
+      status: 0,
+      latencyMs: Date.now() - startedAt,
+      errorMessage: 'Request timed out or failed',
+    });
+    return null;
+  }
 }
 
 function parseIpinfoOrg(orgStr: string | undefined): { asn: string | null; orgName: string | null } {
@@ -591,6 +1171,21 @@ function buildVerdict(params: {
   }
 
   const activeFeedHits = params.communityHits.filter((c) => c.listed).length;
+  const hasTrustedValidation = isRiotBenign || params.otxValidatedBenign;
+  const hasCleanTrustedProfile =
+    hasTrustedValidation &&
+    activeFeedHits === 0 &&
+    !isMaliciousGreyNoise &&
+    !params.reputation.isCompromised &&
+    pdRiskLower !== 'critical' &&
+    pdRiskLower !== 'high' &&
+    pdRiskLower !== 'medium' &&
+    (params.vtMalicious === null || params.vtMalicious === 0) &&
+    (params.abuseScore === null || params.abuseScore < 25) &&
+    params.dnsblListed.length === 0 &&
+    params.otxMalwareCount === 0 &&
+    riskyTags.length === 0 &&
+    (params.reputation.riskScore === null || params.reputation.riskScore < 30);
 
   if (
     activeFeedHits > 0 ||
@@ -602,6 +1197,7 @@ function buildVerdict(params: {
     (params.abuseScore !== null && params.abuseScore >= 60) ||
     params.dnsblListed.length >= 2 ||
     riskyTags.length > 0 ||
+    params.otxMalwareCount > 0 ||
     (params.reputation.riskScore !== null && params.reputation.riskScore >= 85)
   ) {
     return {
@@ -627,10 +1223,19 @@ function buildVerdict(params: {
     };
   }
 
+  if (hasCleanTrustedProfile) {
+    return {
+      level: 'benign_service',
+      label: 'Verified Infrastructure',
+      summary: 'Associated with recognized public infrastructure with clean reputation telemetry.',
+      reasons: reasons.length > 0 ? reasons : ['Clean reputation across queried threat intelligence engines'],
+    };
+  }
+
   if (
     params.dnsblListed.length === 1 ||
     pdRiskLower === 'medium' ||
-    (params.otxPulseCount > 0 && !isRiotBenign && !params.otxValidatedBenign) ||
+    (params.otxPulseCount > 0 && !hasTrustedValidation) ||
     params.vulnCount >= 5 ||
     params.highExposurePorts.length > 0 ||
     params.greynoise.noise ||
@@ -740,8 +1345,25 @@ export async function lookupIpIntelligence(
         announcedPrefix: reserved.range,
         abuseEmail: null,
         rir: 'IANA Special-Purpose Registry',
+        whoisServer: null,
+        whoisComUrl: null,
+        whoisDescr: [],
+        whoisMaintainer: null,
+        whoisTechContacts: [],
+        whoisGeofeedUrl: null,
+        whoisRawRecord: null,
+        domainWhois: null,
         rdapHandle: null,
+        rdapParentHandle: null,
         rdapName: reserved.range,
+        rdapType: 'Special-Purpose Range',
+        rdapCountry: null,
+        rdapOrg: null,
+        rdapAddress: null,
+        rdapRegisteredAt: null,
+        rdapUpdatedAt: null,
+        rdapRemarks: reserved.reason ? [reserved.reason] : [],
+        rdapUrl: null,
         rdapRange: reserved.range,
         rdapCidrs: reserved.range ? [reserved.range] : [],
         rdapStatus: ['reserved'],
@@ -792,8 +1414,12 @@ export async function lookupIpIntelligence(
     };
   }
 
+  const cacheKey = resolvedFromHostname
+    ? `${ip}|${resolvedFromHostname.toLowerCase()}`
+    : ip;
+
   if (!bypassCache) {
-    const cached = reportCache.get(ip);
+    const cached = reportCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       recordLookupEvent({
         ip,
@@ -831,6 +1457,8 @@ export async function lookupIpIntelligence(
     ripeNetRes,
     ripeAbuseRes,
     rdapRes,
+    whoisComIpRes,
+    whoisComDomainRes,
     ptrRecords,
     dnsblChecks,
     localFeeds,
@@ -952,11 +1580,17 @@ export async function lookupIpIntelligence(
       'ripestat',
       `https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${encodedIp}`
     ),
-    fetchJsonSafe<Record<string, unknown>>('rdap', `https://rdap.arin.net/registry/ip/${encodedIp}`),
+    fetchJsonSafe<Record<string, unknown>>(
+      'rdap',
+      `https://rdap.arin.net/registry/ip/${encodedIp}`,
+      { Accept: 'application/rdap+json, application/json' }
+    ),
+    fetchWhoisComIp(ip),
+    resolvedFromHostname ? fetchWhoisComDomain(resolvedFromHostname) : Promise.resolve(null),
     dns.reverse(ip).catch(() => [] as string[]),
     queryDnsbl(ip, ipVersion),
     checkLocalThreatFeeds(ip, ipVersion),
-    queryAdditionalProviders(ip),
+    queryAdditionalProviders(ip, ipVersion),
   ]);
 
   // 1. Authoritative Geolocation Consensus (IPinfo > proxycheck > ip-api.com > ipwho.is)
@@ -1082,10 +1716,7 @@ export async function lookupIpIntelligence(
     pcOperatorRaw && typeof pcOperatorRaw.name === 'string'
       ? {
           name: pcOperatorRaw.name,
-          url:
-            typeof pcOperatorRaw.url === 'string' && pcOperatorRaw.url.startsWith('https://')
-              ? pcOperatorRaw.url
-              : null,
+          url: sanitizeHttpsUrl(pcOperatorRaw.url),
           anonymity: typeof pcOperatorRaw.anonymity === 'string' ? pcOperatorRaw.anonymity : null,
           popularity:
             typeof pcOperatorRaw.popularity === 'string' ? pcOperatorRaw.popularity : null,
@@ -1157,8 +1788,8 @@ export async function lookupIpIntelligence(
     vpnOperator,
   };
 
-  // 4. Network, BGP, RIPEstat, RDAP
-  const rdapInfo = extractRdapDetails(rdapRes.ok ? rdapRes.data : null);
+  // 4. Network, BGP, RIPEstat, RDAP / WHOIS
+  const rdapInfo = extractRdapDetails(rdapRes.ok ? rdapRes.data : null, ip);
   const ripeAsns = ripeNetRes.ok ? ripeNetRes.data?.data?.asns ?? [] : [];
   const ripePrefix = ripeNetRes.ok ? ripeNetRes.data?.data?.prefix ?? null : null;
   const ripeAbuse = ripeAbuseRes.ok ? ripeAbuseRes.data?.data?.abuse_contacts?.[0] ?? null : null;
@@ -1190,6 +1821,8 @@ export async function lookupIpIntelligence(
       ia?.org ??
       iiOrg.orgName ??
       (typeof iwConn.org === 'string' && iwConn.org ? iwConn.org : null) ??
+      rdapInfo.org ??
+      whoisComIpRes.org ??
       rdapInfo.name,
     isp:
       (typeof pcRaw?.provider === 'string' ? pcRaw.provider : null) ??
@@ -1201,13 +1834,31 @@ export async function lookupIpIntelligence(
       ripePrefix ??
       (typeof pcRaw?.range === 'string' ? pcRaw.range : null) ??
       rdapInfo.cidrs[0] ??
+      whoisComIpRes.cidrs[0] ??
       null,
-    abuseEmail: ripeAbuse ?? rdapInfo.abuseEmail,
-    rir: rdapInfo.rir,
-    rdapHandle: rdapInfo.handle,
-    rdapName: rdapInfo.name,
-    rdapRange: rdapInfo.range,
-    rdapCidrs: rdapInfo.cidrs,
+    abuseEmail: ripeAbuse ?? rdapInfo.abuseEmail ?? whoisComDomainRes?.abuseEmail ?? null,
+    rir: rdapInfo.rir ?? whoisComIpRes.rir,
+    whoisServer: rdapInfo.whoisServer ?? whoisComIpRes.whoisServer,
+    whoisComUrl: whoisComIpRes.whoisComUrl,
+    whoisDescr: whoisComIpRes.descr,
+    whoisMaintainer: whoisComIpRes.maintainer,
+    whoisTechContacts: whoisComIpRes.techContacts,
+    whoisGeofeedUrl: whoisComIpRes.geofeedUrl,
+    whoisRawRecord: whoisComIpRes.rawRecord,
+    domainWhois: whoisComDomainRes,
+    rdapHandle: rdapInfo.handle ?? whoisComIpRes.handle,
+    rdapParentHandle: rdapInfo.parentHandle ?? whoisComIpRes.parentHandle,
+    rdapName: rdapInfo.name ?? whoisComIpRes.name,
+    rdapType: rdapInfo.type ?? whoisComIpRes.type,
+    rdapCountry: rdapInfo.country ?? whoisComIpRes.country,
+    rdapOrg: rdapInfo.org ?? whoisComIpRes.org,
+    rdapAddress: rdapInfo.address ?? whoisComIpRes.address,
+    rdapRegisteredAt: rdapInfo.registeredAt ?? whoisComIpRes.registeredAt,
+    rdapUpdatedAt: rdapInfo.updatedAt ?? whoisComIpRes.updatedAt,
+    rdapRemarks: rdapInfo.remarks.length > 0 ? rdapInfo.remarks : whoisComIpRes.descr,
+    rdapUrl: rdapInfo.url,
+    rdapRange: rdapInfo.range ?? whoisComIpRes.range,
+    rdapCidrs: rdapInfo.cidrs.length > 0 ? rdapInfo.cidrs : whoisComIpRes.cidrs,
     rdapStatus: rdapInfo.status,
     ptrRecords:
       ptrRecords.length > 0
@@ -1229,8 +1880,7 @@ export async function lookupIpIntelligence(
     gnData?.classification === 'benign' || gnData?.classification === 'malicious'
       ? gnData.classification
       : 'unknown';
-  const safeGnLink =
-    typeof gnData?.link === 'string' && gnData.link.startsWith('https://') ? gnData.link : null;
+  const safeGnLink = sanitizeHttpsUrl(gnData?.link);
 
   const greynoise: GreyNoiseReport = {
     available: gnAvailable,
@@ -1435,41 +2085,101 @@ export async function lookupIpIntelligence(
   const providers: ProviderEngineResult[] = allProviders.filter((p) => p.status === 'live');
 
   // 9. Multi-Engine Composite Reputation Risk Score (0-100)
+  // Core reputation engines: VirusTotal, AbuseIPDB, GreyNoise, AlienVault OTX
   const dnsblListed = dnsblChecks.filter((c) => c.status === 'listed');
   const highExposurePorts = openPorts.filter((p) => p.exposure === 'high');
   const pcRiskScore = typeof pcRaw?.risk === 'number' ? pcRaw.risk : null;
-  const pdNumeric = pulsediveRiskToNumeric(extraProviders.pulsediveRisk);
   const pcDevices = (pcRaw?.devices as Record<string, unknown> | undefined) ?? {};
 
-  const scoreCandidates: Array<{ score: number; label: string }> = [];
-  if (pcRiskScore !== null) scoreCandidates.push({ score: pcRiskScore, label: 'proxycheck.io' });
-  if (pdNumeric !== null && extraProviders.pulsedive.available && extraProviders.pulsediveRisk !== 'none') {
-    scoreCandidates.push({ score: pdNumeric, label: 'Pulsedive' });
+  const coreEngineScores: Array<{ score: number; label: string }> = [];
+
+  // VirusTotal
+  if (extraProviders.vtMalicious !== null) {
+    const mal = extraProviders.vtMalicious;
+    const susp = extraProviders.vtSuspicious ?? 0;
+    let vtScore = 0;
+    if (mal > 0) {
+      if (mal <= 2) {
+        vtScore = 25 + mal * 15 + Math.min(10, susp * 3);
+      } else if (mal <= 5) {
+        vtScore = 55 + (mal - 2) * 10 + Math.min(10, susp * 2);
+      } else {
+        vtScore = Math.min(100, 85 + (mal - 5) * 3 + Math.min(5, susp));
+      }
+    } else if (susp > 0) {
+      vtScore = Math.min(45, susp * 15);
+    }
+    coreEngineScores.push({ score: Math.min(100, vtScore), label: 'VirusTotal' });
   }
+
+  // AbuseIPDB
   if (extraProviders.abuseConfidenceScore !== null) {
-    scoreCandidates.push({ score: extraProviders.abuseConfidenceScore, label: 'AbuseIPDB' });
-  }
-  if (extraProviders.ipqsFraudScore !== null) {
-    scoreCandidates.push({ score: extraProviders.ipqsFraudScore, label: 'IPQualityScore' });
-  }
-  if (extraProviders.vtMalicious !== null && extraProviders.vtMalicious > 0) {
-    scoreCandidates.push({
-      score: Math.min(100, 45 + extraProviders.vtMalicious * 12),
-      label: 'VirusTotal',
+    coreEngineScores.push({
+      score: Math.max(0, Math.min(100, Math.round(extraProviders.abuseConfidenceScore))),
+      label: 'AbuseIPDB',
     });
   }
-  if (localFeeds.feodoTracker.listed || localFeeds.cinsArmy.listed) {
-    scoreCandidates.push({ score: 92, label: 'Threat Feeds' });
+
+  // GreyNoise
+  if (gnAvailable) {
+    const gnScore =
+      greynoise.classification === 'malicious'
+        ? 90
+        : greynoise.riot || greynoise.classification === 'benign'
+        ? 0
+        : greynoise.noise
+        ? 45
+        : 0;
+    coreEngineScores.push({ score: gnScore, label: 'GreyNoise' });
+  }
+
+  // AlienVault OTX
+  if (otxRes.ok) {
+    let otxScore = 0;
+    if (otxMalwareCount > 0) {
+      otxScore = Math.min(100, 70 + otxMalwareCount * 10);
+    } else if (otxPulseCount > 0 && !otxValidatedBenign) {
+      otxScore = Math.min(90, 10 + otxPulseCount * 10);
+    }
+    coreEngineScores.push({ score: otxScore, label: 'AlienVault OTX' });
   }
 
   let compositeRisk: number | null = null;
   let compositeSource: string | null = null;
-  if (scoreCandidates.length > 0) {
-    // Use the highest authoritative threat signal to avoid diluting real critical detections
-    const top = scoreCandidates.reduce((a, b) => (b.score > a.score ? b : a));
-    compositeRisk = top.score;
-    const uniqueSources = Array.from(new Set(scoreCandidates.map((c) => c.label)));
-    compositeSource = uniqueSources.join(' + ');
+
+  if (coreEngineScores.length > 0) {
+    const maxScore = Math.max(...coreEngineScores.map((c) => c.score));
+    const avgScore =
+      coreEngineScores.reduce((sum, c) => sum + c.score, 0) / coreEngineScores.length;
+    let blended = Math.round(maxScore * 0.6 + avgScore * 0.4);
+
+    if (localFeeds.feodoTracker.listed || localFeeds.cinsArmy.listed) {
+      blended = Math.max(blended, 90);
+    } else if (dnsblListed.length >= 2) {
+      blended = Math.max(blended, 75);
+    }
+
+    compositeRisk = Math.max(0, Math.min(100, blended));
+    compositeSource = coreEngineScores.map((c) => c.label).join(' · ');
+  } else {
+    const fallbackCandidates: Array<{ score: number; label: string }> = [];
+    if (localFeeds.feodoTracker.listed || localFeeds.cinsArmy.listed) {
+      fallbackCandidates.push({ score: 92, label: 'Threat Feeds' });
+    }
+    if (dnsblListed.length > 0) {
+      fallbackCandidates.push({
+        score: Math.min(95, 45 + dnsblListed.length * 20),
+        label: 'DNSBL',
+      });
+    }
+    if (pcRiskScore !== null) {
+      fallbackCandidates.push({ score: pcRiskScore, label: 'proxycheck.io' });
+    }
+    if (fallbackCandidates.length > 0) {
+      const top = fallbackCandidates.reduce((a, b) => (b.score > a.score ? b : a));
+      compositeRisk = top.score;
+      compositeSource = Array.from(new Set(fallbackCandidates.map((c) => c.label))).join(' · ');
+    }
   }
 
   const isCompromised =
@@ -1482,6 +2192,7 @@ export async function lookupIpIntelligence(
     localFeeds.feodoTracker.listed ||
     greynoise.classification === 'malicious' ||
     (extraProviders.abuseConfidenceScore !== null && extraProviders.abuseConfidenceScore >= 25) ||
+    (extraProviders.vtMalicious !== null && extraProviders.vtMalicious >= 3) ||
     isCompromised;
 
   const riskLevel: ReputationSummary['riskLevel'] =
@@ -1534,6 +2245,13 @@ export async function lookupIpIntelligence(
     { name: 'AlienVault OTX', ok: otxRes.ok, note: otxRes.ok ? `${otxPulseCount} pulses` : 'Unavailable' },
     { name: 'GreyNoise', ok: gnAvailable, note: gnAvailable ? (greynoise.noise ? 'Scanner' : greynoise.riot ? 'RIOT' : 'Not observed') : 'Rate limited' },
     { name: 'RIPEstat & RDAP', ok: ripeNetRes.ok || rdapRes.ok, note: ripePrefix ?? rdapInfo.handle ?? 'Registry' },
+    {
+      name: 'Whois.com',
+      ok: whoisComIpRes.ok || whoisComDomainRes !== null,
+      note: whoisComDomainRes
+        ? `${whoisComDomainRes.domain} · ${whoisComDomainRes.registrar ?? 'Domain WHOIS'}`
+        : whoisComIpRes.rir ?? whoisComIpRes.maintainer ?? 'WHOIS Registry',
+    },
   ].filter((s) => s.ok);
 
   const report: IpIntelligenceReport = {
@@ -1581,7 +2299,7 @@ export async function lookupIpIntelligence(
     const oldestKey = reportCache.keys().next().value;
     if (oldestKey) reportCache.delete(oldestKey);
   }
-  reportCache.set(ip, { report, expiresAt: Date.now() + CACHE_TTL_MS });
+  reportCache.set(cacheKey, { report, expiresAt: Date.now() + CACHE_TTL_MS });
 
   const baseUpstreamCalls =
     4 + // ipinfo, proxycheck, ip-api, ipwho.is
@@ -1590,6 +2308,8 @@ export async function lookupIpIntelligence(
     2 + // OTX general + malware
     2 + // RIPEstat network + abuse
     1 + // ARIN RDAP
+    1 + // Whois.com IP
+    (resolvedFromHostname ? 1 : 0) + // Whois.com Domain
     extraProviders.outboundCalls;
 
   recordLookupEvent({

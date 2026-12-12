@@ -51,15 +51,15 @@ export function ProviderMatrixPanel({
 
   return (
     <section aria-labelledby="section-provider-matrix" className="space-y-3">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div>
           <h2
             id="section-provider-matrix"
             className="text-base font-semibold tracking-tight text-slate-900 dark:text-zinc-100"
           >
             Active Threat Intelligence Engines
           </h2>
-          <p className="text-xs text-slate-500 dark:text-zinc-400">
+          <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
             Live verdicts from {liveProviders.length} active intelligence engine
             {liveProviders.length === 1 ? '' : 's'} · {flaggedCount} flagged
           </p>

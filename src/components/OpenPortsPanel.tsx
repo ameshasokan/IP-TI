@@ -81,16 +81,16 @@ export function OpenPortsPanel({
   return (
     <section aria-labelledby="section-ports" className="space-y-5">
       {/* Open Ports & Services */}
-      <div className="space-y-3">
+      <div className="space-y-3.5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+          <div>
             <h2
               id="section-ports"
               className="text-base font-semibold tracking-tight text-slate-900 dark:text-zinc-100"
             >
               Open Ports &amp; Exposed Services
             </h2>
-            <p className="text-xs text-slate-500 dark:text-zinc-400">
+            <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
               Externally observable ports, protocols, and exposure profiles from Shodan InternetDB
             </p>
           </div>

@@ -48,18 +48,28 @@ import {
 import { GeolocationPanel } from './components/GeolocationPanel';
 import { PrivacyReputationPanel } from './components/PrivacyReputationPanel';
 import { OpenPortsPanel } from './components/OpenPortsPanel';
-import { ProviderMatrixPanel } from './components/ProviderMatrixPanel';
+import { OverviewDashboard } from './components/OverviewDashboard';
 import { ThreatReportsPanel } from './components/ThreatReportsPanel';
 import { NetworkWhoisPanel } from './components/NetworkWhoisPanel';
 import { RawJsonPanel } from './components/RawJsonPanel';
 import { InvestigationSkeleton } from './components/InvestigationSkeleton';
 import { ApiUsagePanel } from './components/ApiUsagePanel';
+import { CorrelatedPanel } from './components/CorrelatedPanel';
+import { CountryFlag } from './components/CountryFlag';
+import { CompanyIcon } from './components/CompanyIcon';
 import {
   lookupIpIntelligenceClient,
   lookupMyIpClient,
 } from './services/clientIpIntelligence';
 
-type ActiveView = 'overview' | 'privacy' | 'geolocation' | 'ports' | 'threats' | 'usage';
+type ActiveView =
+  | 'overview'
+  | 'privacy'
+  | 'geolocation'
+  | 'ports'
+  | 'threats'
+  | 'correlated'
+  | 'usage';
 type DisplayMode = 'structured' | 'json';
 
 interface ViewTransitionLike {
@@ -86,10 +96,11 @@ const QUICK_TARGETS: Array<{ ip: string; label: string; context: string }> = [
 
 const NAV_ITEMS: Array<{ id: ActiveView; label: string }> = [
   { id: 'overview', label: 'Overview' },
-  { id: 'privacy', label: 'Privacy & VPN' },
-  { id: 'geolocation', label: 'Geolocation' },
-  { id: 'ports', label: 'Open Ports' },
+  { id: 'privacy', label: 'Privacy & Risk' },
   { id: 'threats', label: 'Threat Reports' },
+  { id: 'ports', label: 'Ports & CVEs' },
+  { id: 'geolocation', label: 'Geo & Network' },
+  { id: 'correlated', label: 'Correlated' },
   { id: 'usage', label: 'API Usage' },
 ];
 
@@ -204,18 +215,21 @@ export default function App() {
   const sampleTargetsRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const themeFallbackTimerRef = useRef<number | null>(null);
+  const lookupSeqRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   // Keep DOM dark class synced on initial mount
   useEffect(() => {
     applyThemeClass(darkMode);
   }, [darkMode]);
 
-  // Cleanup any fallback transition timer on unmount
+  // Cleanup any fallback transition timer or active lookup request on unmount
   useEffect(() => {
     return () => {
       if (themeFallbackTimerRef.current !== null) {
         window.clearTimeout(themeFallbackTimerRef.current);
       }
+      activeAbortRef.current?.abort();
     };
   }, []);
 
@@ -261,6 +275,16 @@ export default function App() {
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, [sampleTargetsOpen]);
+
+  // Close mobile sidebar drawer on Escape key
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileMenuOpen(false);
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [mobileMenuOpen]);
 
   useEffect(() => {
     try {
@@ -361,6 +385,11 @@ export default function App() {
         return;
       }
 
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const seq = ++lookupSeqRef.current;
+
       setLoading(true);
       setError(null);
       setPendingTarget(cleaned);
@@ -374,42 +403,63 @@ export default function App() {
         if (refresh) params.set('refresh', '1');
 
         let data: IpIntelligenceReport | null = null;
+        let serverError: Error | null = null;
 
         try {
           const res = await fetch(`/api/lookup?${params.toString()}`, {
             headers: { Accept: 'application/json' },
+            signal: controller.signal,
           });
           const contentType = res.headers.get('content-type') ?? '';
           if (contentType.includes('application/json')) {
             const payload = await res.json();
             if (!res.ok) {
-              throw new Error(
+              serverError = new Error(
                 payload?.error || 'Lookup failed. Check the IP address and retry.'
               );
+            } else {
+              data = payload as IpIntelligenceReport;
             }
-            data = payload as IpIntelligenceReport;
           }
         } catch (apiErr) {
-          if (
-            apiErr instanceof Error &&
-            /Invalid format|Could not resolve|Please provide|Lookup failed/i.test(apiErr.message)
-          ) {
-            throw apiErr;
+          if (apiErr instanceof DOMException && apiErr.name === 'AbortError') {
+            return;
           }
+          // Network or non-JSON proxy error falls through to direct browser lookup
+        }
+
+        if (serverError) {
+          throw serverError;
+        }
+
+        if (lookupSeqRef.current !== seq || controller.signal.aborted) {
+          return;
         }
 
         if (!data) {
           data = await lookupIpIntelligenceClient(cleaned);
         }
 
+        if (lookupSeqRef.current !== seq || controller.signal.aborted) {
+          return;
+        }
+
         setReport(data);
         recordHistory(data);
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        if (lookupSeqRef.current !== seq) {
+          return;
+        }
         setError(
           err instanceof Error ? err.message : 'Unable to reach intelligence service.'
         );
       } finally {
-        setLoading(false);
+        if (lookupSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [recordHistory]
@@ -636,8 +686,14 @@ export default function App() {
                       <span className="font-mono text-xs font-medium truncate">
                         {item.ip}
                       </span>
-                      <span className="font-mono text-[11px] text-slate-500 dark:text-zinc-500 shrink-0">
-                        {item.countryCode ?? '—'}
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-500 dark:text-zinc-500 shrink-0">
+                        {item.countryCode && (
+                          <CountryFlag
+                            countryCode={item.countryCode}
+                            className="w-3.5 h-[10px]"
+                          />
+                        )}
+                        <span>{item.countryCode ?? '—'}</span>
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
@@ -702,10 +758,10 @@ export default function App() {
             <span>MY - TI</span>
           </a>
 
-          {/* Zone 2: Clean single-line nav links + Sample Targets next to API Usage */}
+          {/* Zone 2: Clean single-line section navigation */}
           <nav
             aria-label="Intelligence report sections"
-            className="hidden md:flex items-center h-full gap-5 lg:gap-6 text-xs lg:text-[13px] font-medium"
+            className="hidden md:flex items-center h-full gap-3.5 lg:gap-5 xl:gap-6 text-xs lg:text-[13px] font-medium"
           >
             {NAV_ITEMS.map((item) => {
               const active =
@@ -741,85 +797,6 @@ export default function App() {
                 </button>
               );
             })}
-
-            {/* Sample Targets dropdown right next to API Usage */}
-            <div ref={sampleTargetsRef} className="relative h-full flex items-center">
-              <button
-                type="button"
-                aria-expanded={sampleTargetsOpen}
-                aria-haspopup="menu"
-                onClick={() => setSampleTargetsOpen((prev) => !prev)}
-                className={`relative h-full inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  sampleTargetsOpen
-                    ? 'text-slate-900 dark:text-zinc-100'
-                    : 'text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                }`}
-              >
-                <span>Sample Targets</span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                    sampleTargetsOpen ? 'rotate-180' : ''
-                  }`}
-                  aria-hidden="true"
-                />
-                <span
-                  aria-hidden="true"
-                  className={`absolute inset-x-0 bottom-0 h-[2px] rounded-full transition-opacity duration-150 ${
-                    sampleTargetsOpen
-                      ? 'bg-sky-600 dark:bg-sky-400 opacity-100'
-                      : 'bg-transparent opacity-0'
-                  }`}
-                />
-              </button>
-
-              {sampleTargetsOpen && (
-                <div
-                  role="menu"
-                  aria-label="Sample target IP addresses"
-                  className="animate-dropdown-enter absolute right-0 top-[calc(100%+6px)] w-80 rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shadow-xl dark:shadow-[0_20px_50px_rgba(0,0,0,0.85)] overflow-hidden z-50"
-                >
-                  <div className="px-3.5 py-2.5 border-b border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-[#050506]">
-                    <p className="text-xs font-semibold text-slate-800 dark:text-zinc-200">
-                      Sample Targets
-                    </p>
-                    <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
-                      One-click reference IPs across VPN, Tor, and clean hosts
-                    </p>
-                  </div>
-                  <ul className="divide-y divide-slate-100 dark:divide-zinc-900/90 p-1.5">
-                    {QUICK_TARGETS.map((item) => {
-                      const isActive = report?.ip === item.ip;
-                      return (
-                        <li key={item.ip}>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            onClick={() => void runLookup(item.ip)}
-                            className={`w-full text-left px-3 py-2 rounded-lg transition-colors cursor-pointer ${
-                              isActive
-                                ? 'bg-sky-50/90 dark:bg-[#141418] text-sky-900 dark:text-zinc-100'
-                                : 'hover:bg-slate-50 dark:hover:bg-zinc-900/80 text-slate-800 dark:text-zinc-200'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-xs font-semibold truncate">
-                                {item.ip}
-                              </span>
-                              <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 shrink-0">
-                                {item.label}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-slate-500 dark:text-zinc-500 truncate mt-0.5">
-                              {item.context}
-                            </p>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-            </div>
           </nav>
 
           {/* Zone 3: 1 Primary Action */}
@@ -883,271 +860,311 @@ export default function App() {
         )}
 
         {/* Main Viewport */}
-        <main id="top" className="flex-1 min-w-0 px-4 sm:px-6 py-4 sm:py-5 space-y-5">
-          {/* Unified Command & Utility Bar (consistent h-9 control heights) */}
-          <div className="space-y-2.5">
-            <form
-              onSubmit={handleSubmit}
-              className="flex flex-col lg:flex-row items-stretch lg:items-center gap-2"
-            >
-              <div className="flex items-center gap-2 flex-1 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setMobileMenuOpen(true)}
-                  aria-label="Open history sidebar"
-                  className="lg:hidden inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors shrink-0 cursor-pointer"
-                >
-                  <Menu className="w-4 h-4" aria-hidden="true" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setSidebarOpen((prev) => !prev)}
-                  aria-label={sidebarOpen ? 'Collapse sidebar' : 'Expand sidebar'}
-                  title={
-                    sidebarOpen
-                      ? 'Hide sidebar for full screen'
-                      : 'Show public IP & history sidebar'
-                  }
-                  className="hidden lg:inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors shrink-0 cursor-pointer"
-                >
-                  {sidebarOpen ? (
-                    <PanelLeftClose className="w-4 h-4" aria-hidden="true" />
-                  ) : (
-                    <PanelLeftOpen className="w-4 h-4" aria-hidden="true" />
-                  )}
-                </button>
-
-                <div className="relative flex-1 min-w-0">
-                  <Search
-                    className="w-4 h-4 text-slate-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={inputValue}
-                    onChange={(e) => setInputValue(e.target.value)}
-                    placeholder="Enter IPv4, IPv6, or domain (e.g. 185.220.101.1, 193.32.126.66, 45.33.32.156)"
-                    aria-label="IP address or hostname"
-                    spellCheck={false}
-                    autoComplete="off"
-                    className="w-full h-9 pl-9 pr-9 text-xs sm:text-sm font-mono rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-sky-500/35 focus:border-sky-600 dark:focus:border-sky-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:shadow-none"
-                  />
-                  {!inputValue && (
-                    <kbd
-                      aria-hidden="true"
-                      className="hidden sm:inline-flex items-center justify-center w-5 h-5 text-[11px] font-mono text-slate-400 dark:text-zinc-500 border border-slate-200 dark:border-zinc-800 rounded bg-slate-50 dark:bg-[#050506] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none"
-                    >
-                      /
-                    </kbd>
-                  )}
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="inline-flex items-center justify-center h-9 px-4 text-xs sm:text-[13px] font-medium rounded-lg bg-sky-700 hover:bg-sky-800 dark:bg-sky-600 dark:hover:bg-sky-500 text-white disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {loading ? 'Inspecting...' : 'Search IP'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleCheckMyIp}
-                  disabled={loading || detectingMyIp}
-                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs sm:text-[13px] font-medium rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                  title="Inspect your real public IP address"
-                >
-                  <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{detectingMyIp ? 'Detecting...' : 'My IP'}</span>
-                </button>
-
-                {report && !loading && (
-                  <div
-                    className="inline-flex items-center h-9 p-0.5 rounded-lg bg-slate-100 dark:bg-[#060608] border border-slate-200/90 dark:border-zinc-800 shrink-0"
-                    role="tablist"
-                    aria-label="Report format"
+        <main id="top" className="flex-1 min-w-0 px-4 sm:px-6 py-4 sm:py-5">
+          <div className="max-w-[1440px] mx-auto w-full space-y-5">
+            {/* Unified Command & Utility Bar (consistent h-9 control heights) */}
+            <div className="space-y-2.5">
+              <form
+                onSubmit={handleSubmit}
+                className="flex flex-col lg:flex-row items-stretch lg:items-center gap-2"
+              >
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuOpen(true)}
+                    aria-label="Open history sidebar"
+                    className="lg:hidden inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors shrink-0 cursor-pointer"
                   >
+                    <Menu className="w-4 h-4" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen((prev) => !prev)}
+                    aria-label={sidebarOpen ? 'Collapse sidebar' : 'Expand sidebar'}
+                    title={
+                      sidebarOpen
+                        ? 'Hide sidebar for full screen'
+                        : 'Show public IP & history sidebar'
+                    }
+                    className="hidden lg:inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors shrink-0 cursor-pointer"
+                  >
+                    {sidebarOpen ? (
+                      <PanelLeftClose className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <PanelLeftOpen className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+
+                  <div className="relative flex-1 min-w-0">
+                    <Search
+                      className="w-4 h-4 text-slate-400 dark:text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                      aria-hidden="true"
+                    />
+                    <input
+                      ref={searchInputRef}
+                      type="text"
+                      value={inputValue}
+                      onChange={(e) => setInputValue(e.target.value)}
+                      placeholder="Enter IPv4, IPv6, or domain (e.g. 185.220.101.1, 193.32.126.66, 45.33.32.156)"
+                      aria-label="IP address or hostname"
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="w-full h-9 pl-9 pr-9 text-xs sm:text-sm font-mono rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-900 dark:text-zinc-100 placeholder:font-sans placeholder:text-slate-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-sky-500/35 focus:border-sky-600 dark:focus:border-sky-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:shadow-none"
+                    />
+                    {inputValue ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInputValue('');
+                          searchInputRef.current?.focus();
+                        }}
+                        aria-label="Clear target input"
+                        className="inline-flex items-center justify-center w-6 h-6 rounded-md text-slate-400 hover:text-slate-700 dark:text-zinc-500 dark:hover:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 absolute right-1.5 top-1/2 -translate-y-1/2 transition-colors cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <kbd
+                        aria-hidden="true"
+                        className="hidden sm:inline-flex items-center justify-center w-5 h-5 text-[11px] font-mono text-slate-400 dark:text-zinc-500 border border-slate-200 dark:border-zinc-800 rounded bg-slate-50 dark:bg-[#050506] absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none"
+                      >
+                        /
+                      </kbd>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="inline-flex items-center justify-center h-9 px-4 text-xs sm:text-[13px] font-medium rounded-lg bg-sky-700 hover:bg-sky-800 dark:bg-sky-600 dark:hover:bg-sky-500 text-white disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {loading ? 'Inspecting...' : 'Search IP'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCheckMyIp}
+                    disabled={loading || detectingMyIp}
+                    className="inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-xs sm:text-[13px] font-medium rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Inspect your real public IP address"
+                  >
+                    <LocateFixed className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{detectingMyIp ? 'Detecting...' : 'My IP'}</span>
+                  </button>
+
+                  {/* Sample Targets Preset Menu */}
+                  <div ref={sampleTargetsRef} className="relative shrink-0">
                     <button
                       type="button"
-                      role="tab"
-                      aria-selected={displayMode === 'structured'}
-                      onClick={() => setDisplayMode('structured')}
-                      className={`inline-flex items-center gap-1.5 h-full px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                        displayMode === 'structured'
-                          ? 'bg-white dark:bg-[#18181B] text-slate-900 dark:text-zinc-100 shadow-xs'
-                          : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                      aria-expanded={sampleTargetsOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setSampleTargetsOpen((prev) => !prev)}
+                      className={`inline-flex items-center justify-center gap-1.5 h-9 px-3 text-xs sm:text-[13px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        sampleTargetsOpen
+                          ? 'border-sky-300 dark:border-sky-500/40 bg-sky-50/70 dark:bg-sky-500/[0.08] text-sky-900 dark:text-zinc-100'
+                          : 'border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900'
                       }`}
                     >
-                      <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>Summary</span>
+                      <span>Samples</span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                          sampleTargetsOpen ? 'rotate-180' : ''
+                        }`}
+                        aria-hidden="true"
+                      />
                     </button>
+
+                    {sampleTargetsOpen && (
+                      <div
+                        role="menu"
+                        aria-label="Sample target IP addresses"
+                        className="animate-dropdown-enter absolute left-0 sm:left-auto sm:right-0 top-[calc(100%+6px)] w-72 sm:w-80 rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] shadow-xl dark:shadow-[0_20px_50px_rgba(0,0,0,0.85)] overflow-hidden z-50"
+                      >
+                        <div className="px-3.5 py-2.5 border-b border-slate-200/80 dark:border-zinc-800/80 bg-slate-50/80 dark:bg-[#050506]">
+                          <p className="text-xs font-semibold text-slate-800 dark:text-zinc-200">
+                            Sample Targets
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
+                            Reference IPs across VPN, Tor, and clean hosts
+                          </p>
+                        </div>
+                        <ul className="divide-y divide-slate-100 dark:divide-zinc-900/90 p-1.5">
+                          {QUICK_TARGETS.map((item) => {
+                            const isActive = report?.ip === item.ip;
+                            return (
+                              <li key={item.ip}>
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  onClick={() => void runLookup(item.ip)}
+                                  className={`w-full text-left px-3 py-2 rounded-lg transition-colors cursor-pointer ${
+                                    isActive
+                                      ? 'bg-sky-50/90 dark:bg-[#141418] text-sky-900 dark:text-zinc-100'
+                                      : 'hover:bg-slate-50 dark:hover:bg-zinc-900/80 text-slate-800 dark:text-zinc-200'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-mono text-xs font-semibold truncate">
+                                      {item.ip}
+                                    </span>
+                                    <span className="text-[11px] font-medium text-slate-500 dark:text-zinc-400 shrink-0">
+                                      {item.label}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 dark:text-zinc-500 truncate mt-0.5">
+                                    {item.context}
+                                  </p>
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+
+                  {report && !loading && (
+                    <div
+                      className="inline-flex items-center h-9 p-0.5 rounded-lg bg-slate-100 dark:bg-[#060608] border border-slate-200/90 dark:border-zinc-800 shrink-0"
+                      role="tablist"
+                      aria-label="Report format"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={displayMode === 'structured'}
+                        onClick={() => setDisplayMode('structured')}
+                        className={`inline-flex items-center gap-1.5 h-full px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                          displayMode === 'structured'
+                            ? 'bg-white dark:bg-[#18181B] text-slate-900 dark:text-zinc-100 shadow-xs'
+                            : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Summary</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={displayMode === 'json'}
+                        onClick={() => setDisplayMode('json')}
+                        className={`inline-flex items-center gap-1.5 h-full px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                          displayMode === 'json'
+                            ? 'bg-white dark:bg-[#18181B] text-slate-900 dark:text-zinc-100 shadow-xs'
+                            : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        <Braces className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>JSON</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Fixed-size Animated Theme Switch (zero geometry shift) */}
+                  <button
+                    type="button"
+                    onClick={handleToggleTheme}
+                    aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+                    title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+                    className="relative inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors shrink-0 cursor-pointer overflow-hidden"
+                  >
+                    <Sun
+                      aria-hidden="true"
+                      className={`w-4 h-4 absolute transition-all duration-200 ${
+                        darkMode
+                          ? 'opacity-100 rotate-0 scale-100'
+                          : 'opacity-0 -rotate-90 scale-75'
+                      }`}
+                    />
+                    <Moon
+                      aria-hidden="true"
+                      className={`w-4 h-4 absolute transition-all duration-200 ${
+                        darkMode
+                          ? 'opacity-0 rotate-90 scale-75'
+                          : 'opacity-100 rotate-0 scale-100'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </form>
+
+              {/* Mobile Nav + Secondary Report Actions */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {NAV_ITEMS.map((item) => {
+                    const active =
+                      item.id === 'usage'
+                        ? activeView === 'usage'
+                        : activeView === item.id && displayMode === 'structured';
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveView(item.id);
+                          setSampleTargetsOpen(false);
+                          if (item.id !== 'usage') {
+                            setDisplayMode('structured');
+                          }
+                        }}
+                        className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-slate-900 dark:bg-sky-600 text-white'
+                            : 'bg-white dark:bg-[#0A0A0C] text-slate-600 dark:text-zinc-300 border border-slate-200/90 dark:border-zinc-800'
+                        }`}
+                      >
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {report && !loading && activeView !== 'usage' && (
+                  <div className="flex flex-wrap items-center gap-3 ml-auto text-xs">
                     <button
                       type="button"
-                      role="tab"
-                      aria-selected={displayMode === 'json'}
-                      onClick={() => setDisplayMode('json')}
-                      className={`inline-flex items-center gap-1.5 h-full px-2.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                        displayMode === 'json'
-                          ? 'bg-white dark:bg-[#18181B] text-slate-900 dark:text-zinc-100 shadow-xs'
-                          : 'text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-200'
-                      }`}
+                      onClick={() => void runLookup(report.ip, true)}
+                      className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
                     >
-                      <Braces className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>JSON</span>
+                      <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Refresh Live</span>
+                    </button>
+                    <span className="text-slate-300 dark:text-zinc-800" aria-hidden="true">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyBrief}
+                      className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      {copiedBrief ? (
+                        <ClipboardCheck
+                          className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>{copiedBrief ? 'Copied Brief' : 'Copy Markdown'}</span>
+                    </button>
+                    <span className="text-slate-300 dark:text-zinc-800" aria-hidden="true">
+                      ·
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Export CSV</span>
                     </button>
                   </div>
                 )}
-
-                {/* Fixed-size Animated Theme Switch (zero geometry shift) */}
-                <button
-                  type="button"
-                  onClick={handleToggleTheme}
-                  aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-                  title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
-                  className="relative inline-flex items-center justify-center h-9 w-9 rounded-lg border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors shrink-0 cursor-pointer overflow-hidden"
-                >
-                  <Sun
-                    aria-hidden="true"
-                    className={`w-4 h-4 absolute transition-all duration-200 ${
-                      darkMode
-                        ? 'opacity-100 rotate-0 scale-100'
-                        : 'opacity-0 -rotate-90 scale-75'
-                    }`}
-                  />
-                  <Moon
-                    aria-hidden="true"
-                    className={`w-4 h-4 absolute transition-all duration-200 ${
-                      darkMode
-                        ? 'opacity-0 rotate-90 scale-75'
-                        : 'opacity-100 rotate-0 scale-100'
-                    }`}
-                  />
-                </button>
               </div>
-            </form>
-
-            {/* Mobile Nav + Secondary Report Actions */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-0.5">
-                {NAV_ITEMS.map((item) => {
-                  const active =
-                    item.id === 'usage'
-                      ? activeView === 'usage'
-                      : activeView === item.id && displayMode === 'structured';
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveView(item.id);
-                        setSampleTargetsOpen(false);
-                        if (item.id !== 'usage') {
-                          setDisplayMode('structured');
-                        }
-                      }}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-slate-900 dark:bg-sky-600 text-white'
-                          : 'bg-white dark:bg-[#0A0A0C] text-slate-600 dark:text-zinc-300 border border-slate-200/90 dark:border-zinc-800'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-
-                <button
-                  type="button"
-                  onClick={() => setSampleTargetsOpen((prev) => !prev)}
-                  className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                    sampleTargetsOpen
-                      ? 'bg-slate-900 dark:bg-sky-600 text-white'
-                      : 'bg-white dark:bg-[#0A0A0C] text-slate-600 dark:text-zinc-300 border border-slate-200/90 dark:border-zinc-800'
-                  }`}
-                >
-                  <span>Sample Targets</span>
-                  <ChevronDown
-                    className={`w-3 h-3 transition-transform duration-150 ${
-                      sampleTargetsOpen ? 'rotate-180' : ''
-                    }`}
-                    aria-hidden="true"
-                  />
-                </button>
-              </div>
-
-              {report && !loading && activeView !== 'usage' && (
-                <div className="flex flex-wrap items-center gap-3 ml-auto text-xs">
-                  <button
-                    type="button"
-                    onClick={() => void runLookup(report.ip, true)}
-                    className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Refresh Live</span>
-                  </button>
-                  <span className="text-slate-300 dark:text-zinc-800" aria-hidden="true">
-                    ·
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopyBrief}
-                    className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    {copiedBrief ? (
-                      <ClipboardCheck
-                        className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400"
-                        aria-hidden="true"
-                      />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    <span>{copiedBrief ? 'Copied Brief' : 'Copy Markdown'}</span>
-                  </button>
-                  <span className="text-slate-300 dark:text-zinc-800" aria-hidden="true">
-                    ·
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleExportCsv}
-                    className="inline-flex items-center gap-1.5 text-slate-600 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-zinc-100 transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Export CSV</span>
-                  </button>
-                </div>
-              )}
             </div>
-
-            {/* Mobile Sample Targets Drawer Strip */}
-            {sampleTargetsOpen && (
-              <div className="animate-dropdown-enter md:hidden grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-2 rounded-xl border border-slate-200/90 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C]">
-                {QUICK_TARGETS.map((item) => (
-                  <button
-                    key={item.ip}
-                    type="button"
-                    onClick={() => void runLookup(item.ip)}
-                    className="text-left px-3 py-2 rounded-lg border border-slate-200/70 dark:border-zinc-800/80 hover:bg-slate-50 dark:hover:bg-zinc-900 transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-medium text-slate-900 dark:text-zinc-100">
-                        {item.ip}
-                      </span>
-                      <span className="text-[11px] text-slate-500 dark:text-zinc-400">
-                        {item.label}
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-500 dark:text-zinc-500 truncate mt-0.5">
-                      {item.context}
-                    </p>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
 
           {/* Dedicated API Usage & Quotas View */}
           {activeView === 'usage' ? (
@@ -1269,8 +1286,15 @@ export default function App() {
                             )}
                             {(report.network.org || report.network.isp) && (
                               <>
-                                <span className="text-slate-700 dark:text-zinc-200">
-                                  {report.network.org ?? report.network.isp}
+                                <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-zinc-200 min-w-0">
+                                  <CompanyIcon
+                                    name={report.network.org ?? report.network.isp}
+                                    domain={report.network.domain}
+                                    className="w-3.5 h-3.5"
+                                  />
+                                  <span className="truncate">
+                                    {report.network.org ?? report.network.isp}
+                                  </span>
                                 </span>
                                 <span aria-hidden="true">·</span>
                               </>
@@ -1319,14 +1343,14 @@ export default function App() {
                     </div>
 
                     {/* 4-Column Full-Width Interactive Key Findings Strip */}
-                    <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200/90 dark:divide-zinc-800/80 border-t border-slate-200/90 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-[#060608]">
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-px border-t border-slate-200/90 dark:border-zinc-800/80 bg-slate-200/90 dark:bg-zinc-800/80">
                       <button
                         type="button"
                         onClick={() => {
                           setActiveView('privacy');
                           setDisplayMode('structured');
                         }}
-                        className="group px-4 py-3.5 sm:px-5 text-left hover:bg-slate-100/80 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
+                        className="group px-4 py-3.5 sm:px-5 text-left bg-slate-50 dark:bg-[#060608] hover:bg-slate-100/90 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
@@ -1350,10 +1374,10 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
-                          setActiveView('threats');
+                          setActiveView('privacy');
                           setDisplayMode('structured');
                         }}
-                        className="group px-4 py-3.5 sm:px-5 text-left hover:bg-slate-100/80 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
+                        className="group px-4 py-3.5 sm:px-5 text-left bg-slate-50 dark:bg-[#060608] hover:bg-slate-100/90 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
@@ -1381,7 +1405,7 @@ export default function App() {
                           setActiveView('ports');
                           setDisplayMode('structured');
                         }}
-                        className="group px-4 py-3.5 sm:px-5 text-left hover:bg-slate-100/80 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
+                        className="group px-4 py-3.5 sm:px-5 text-left bg-slate-50 dark:bg-[#060608] hover:bg-slate-100/90 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
@@ -1418,7 +1442,7 @@ export default function App() {
                           setActiveView('geolocation');
                           setDisplayMode('structured');
                         }}
-                        className="group px-4 py-3.5 sm:px-5 text-left hover:bg-slate-100/80 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
+                        className="group px-4 py-3.5 sm:px-5 text-left bg-slate-50 dark:bg-[#060608] hover:bg-slate-100/90 dark:hover:bg-zinc-900/70 transition-colors cursor-pointer"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
@@ -1429,10 +1453,18 @@ export default function App() {
                             aria-hidden="true"
                           />
                         </div>
-                        <p className="mt-1 text-sm sm:text-base font-semibold text-slate-900 dark:text-zinc-100 truncate">
-                          {[report.geolocation.city, report.geolocation.countryCode]
-                            .filter(Boolean)
-                            .join(', ') || (report.isPrivateOrReserved ? 'Local Range' : 'Unknown')}
+                        <p className="mt-1 flex items-center gap-1.5 text-sm sm:text-base font-semibold text-slate-900 dark:text-zinc-100 min-w-0">
+                          {report.geolocation.countryCode && (
+                            <CountryFlag
+                              countryCode={report.geolocation.countryCode}
+                              countryName={report.geolocation.country}
+                            />
+                          )}
+                          <span className="truncate">
+                            {[report.geolocation.city, report.geolocation.countryCode]
+                              .filter(Boolean)
+                              .join(', ') || (report.isPrivateOrReserved ? 'Local Range' : 'Unknown')}
+                          </span>
                         </p>
                         <p className="text-[11px] text-slate-500 dark:text-zinc-400 truncate mt-0.5">
                           {report.geolocation.region
@@ -1451,54 +1483,21 @@ export default function App() {
                     {displayMode === 'json' ? (
                       <RawJsonPanel report={report} onDownload={handleExportJson} />
                     ) : activeView === 'overview' ? (
-                      <div className="space-y-5">
-                        {/* Row 1: Active Threat Intelligence Engines */}
-                        <ProviderMatrixPanel
-                          providers={report.threatReports.providers}
-                          isPrivateOrReserved={report.isPrivateOrReserved}
-                        />
-
-                        {/* Row 2: Wide-Screen 2-Column Split — Privacy & Risk + Geolocation Map */}
-                        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
-                          <div className="xl:col-span-6 flex flex-col">
-                            <PrivacyReputationPanel
-                              privacy={report.privacy}
-                              reputation={report.reputation}
-                              threatReports={report.threatReports}
-                              openPortCount={report.openPorts.length}
-                              vulnCount={report.vulnerabilities.length}
-                              isPrivateOrReserved={report.isPrivateOrReserved}
-                              compact
-                            />
-                          </div>
-                          <div className="xl:col-span-6 flex flex-col">
-                            <GeolocationPanel
-                              geolocation={report.geolocation}
-                              verdictLevel={report.verdict.level}
-                              isPrivateOrReserved={report.isPrivateOrReserved}
-                              compact
-                            />
-                          </div>
-                        </div>
-
-                        {/* Row 3: Open Ports, Software Fingerprints & CVEs */}
-                        <OpenPortsPanel
-                          openPorts={report.openPorts}
-                          cpes={report.cpes}
-                          vulnerabilities={report.vulnerabilities}
-                          isPrivateOrReserved={report.isPrivateOrReserved}
-                        />
-
-                        {/* Row 4: Threat Reports, Pulsedive, GreyNoise, DNSBL & OTX */}
-                        <ThreatReportsPanel
-                          threatReports={report.threatReports}
-                          isPrivateOrReserved={report.isPrivateOrReserved}
-                          hideMatrix
-                        />
-
-                        {/* Row 5: Network Routing, RDAP & Active Sources */}
-                        <NetworkWhoisPanel network={report.network} sources={report.sources} />
-                      </div>
+                      <OverviewDashboard
+                        report={report}
+                        onNavigate={(section) => {
+                          setActiveView(section);
+                          setDisplayMode('structured');
+                        }}
+                      />
+                    ) : activeView === 'correlated' ? (
+                      <CorrelatedPanel
+                        report={report}
+                        onNavigate={(section) => {
+                          setActiveView(section);
+                          setDisplayMode('structured');
+                        }}
+                      />
                     ) : (
                       <>
                         {activeView === 'privacy' && (
@@ -1513,7 +1512,7 @@ export default function App() {
                         )}
 
                         {activeView === 'geolocation' && (
-                          <div className="space-y-5">
+                          <div className="space-y-6">
                             <GeolocationPanel
                               geolocation={report.geolocation}
                               verdictLevel={report.verdict.level}
@@ -1545,6 +1544,7 @@ export default function App() {
               )}
             </>
           )}
+          </div>
         </main>
       </div>
     </div>

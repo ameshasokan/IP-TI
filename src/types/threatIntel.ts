@@ -68,6 +68,22 @@ export interface GeolocationInfo {
   timezoneUtcOffset: string | null;
 }
 
+export interface DomainWhoisInfo {
+  domain: string;
+  whoisComUrl: string;
+  registrar: string | null;
+  ianaId: string | null;
+  registeredOn: string | null;
+  expiresOn: string | null;
+  updatedOn: string | null;
+  status: string[];
+  nameServers: string[];
+  abuseEmail: string | null;
+  abusePhone: string | null;
+  registrantState: string | null;
+  registrantCountry: string | null;
+}
+
 export interface NetworkInfo {
   asn: string | null;
   asName: string | null;
@@ -77,8 +93,25 @@ export interface NetworkInfo {
   announcedPrefix: string | null;
   abuseEmail: string | null;
   rir: string | null;
+  whoisServer: string | null;
+  whoisComUrl: string | null;
+  whoisDescr: string[];
+  whoisMaintainer: string | null;
+  whoisTechContacts: string[];
+  whoisGeofeedUrl: string | null;
+  whoisRawRecord: string | null;
+  domainWhois: DomainWhoisInfo | null;
   rdapHandle: string | null;
+  rdapParentHandle: string | null;
   rdapName: string | null;
+  rdapType: string | null;
+  rdapCountry: string | null;
+  rdapOrg: string | null;
+  rdapAddress: string | null;
+  rdapRegisteredAt: string | null;
+  rdapUpdatedAt: string | null;
+  rdapRemarks: string[];
+  rdapUrl: string | null;
   rdapRange: string | null;
   rdapCidrs: string[];
   rdapStatus: string[];

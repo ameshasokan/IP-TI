@@ -11,7 +11,34 @@ import type {
 
 const USER_AGENT = 'MY-TI-Workbench/1.0';
 const PROBE_TIMEOUT_MS = 6000;
+const PROBE_COOLDOWN_MS = 15_000;
 const USAGE_FILE_PATH = path.join(os.tmpdir(), 'myti-api-usage-v1.json');
+const SECRET_ENV_VARS = [
+  'ABUSEIPDB_API_KEY',
+  'CENSYS_API_ID',
+  'CENSYS_API_SECRET',
+  'CRIMINALIP_API_KEY',
+  'GREYNOISE_API_KEY',
+  'IPQS_API_KEY',
+  'OTX_API_KEY',
+  'SHODAN_API_KEY',
+  'VIRUSTOTAL_API_KEY',
+  'GEMINI_API_KEY',
+];
+
+function redactSecrets(input: string): string {
+  let sanitized = input.replace(
+    /([?&](?:key|api_?key|token|secret|password)=)[^&\s]+/gi,
+    '$1[REDACTED]'
+  );
+  for (const varName of SECRET_ENV_VARS) {
+    const val = process.env[varName]?.trim();
+    if (val && val.length >= 6 && sanitized.includes(val)) {
+      sanitized = sanitized.split(val).join('[REDACTED]');
+    }
+  }
+  return sanitized;
+}
 
 interface ProviderDefinition {
   id: string;
@@ -74,9 +101,9 @@ const PROVIDER_CATALOG: ProviderDefinition[] = [
     name: 'Censys',
     category: 'threat_intel',
     tier: 'keyed',
-    keyEnvVar: 'CENSYS_API_ID',
-    dashboardUrl: 'https://search.censys.io/account/api',
-    defaultNote: 'Live monthly quota via /api/v1/account',
+    keyEnvVar: 'CENSYS_API_SECRET',
+    dashboardUrl: 'https://accounts.censys.io/settings/api',
+    defaultNote: 'Platform API v3 (PAT) or Search API v2 host telemetry',
   },
   {
     id: 'greynoise',
@@ -92,9 +119,9 @@ const PROVIDER_CATALOG: ProviderDefinition[] = [
     name: 'Pulsedive',
     category: 'threat_intel',
     tier: 'public',
-    keyEnvVar: 'PULSEDIVE_API_KEY',
+    keyEnvVar: null,
     dashboardUrl: 'https://pulsedive.com/account/',
-    defaultNote: 'Public API (30 req/min unauthenticated, higher with key)',
+    defaultNote: 'Public API (30 req/min unauthenticated)',
   },
   {
     id: 'otx',
@@ -167,6 +194,15 @@ const PROVIDER_CATALOG: ProviderDefinition[] = [
     keyEnvVar: null,
     dashboardUrl: 'https://www.arin.net/resources/registry/whois/rdap/',
     defaultNote: 'Free public WHOIS / RDAP registration registry',
+  },
+  {
+    id: 'whois_com',
+    name: 'Whois.com',
+    category: 'network',
+    tier: 'public',
+    keyEnvVar: null,
+    dashboardUrl: 'https://www.whois.com/whois/',
+    defaultNote: 'Public IP & domain WHOIS registry records',
   },
 ];
 
@@ -286,16 +322,53 @@ function schedulePersist(): void {
   persistTimer = setTimeout(async () => {
     persistTimer = null;
     try {
-      await fs.writeFile(USAGE_FILE_PATH, JSON.stringify(state), 'utf8');
+      await fs.writeFile(USAGE_FILE_PATH, JSON.stringify(state), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
     } catch {
       // Ignore temp disk write issues
     }
   }, 500);
 }
 
+interface CooldownEntry {
+  until: number;
+  reason: string;
+  status: number;
+}
+
+const providerCooldowns = new Map<string, CooldownEntry>();
+
+export function getProviderCooldown(providerId: string): CooldownEntry | null {
+  const entry = providerCooldowns.get(providerId);
+  if (!entry) return null;
+  if (entry.until <= Date.now()) {
+    providerCooldowns.delete(providerId);
+    return null;
+  }
+  return entry;
+}
+
+export function setProviderCooldown(
+  providerId: string,
+  ttlMs: number,
+  reason: string,
+  status: number
+): void {
+  if (ttlMs <= 0) return;
+  providerCooldowns.set(providerId, {
+    until: Date.now() + ttlMs,
+    reason,
+    status,
+  });
+}
+
 function isProviderConfigured(def: ProviderDefinition): boolean {
   if (def.id === 'censys') {
-    return Boolean(process.env.CENSYS_API_ID?.trim() && process.env.CENSYS_API_SECRET?.trim());
+    const id = process.env.CENSYS_API_ID?.trim() || '';
+    const secret = process.env.CENSYS_API_SECRET?.trim() || '';
+    return Boolean((id && secret) || secret.startsWith('censys_'));
   }
   if (def.tier === 'keyed' && def.keyEnvVar) {
     return Boolean(process.env[def.keyEnvVar]?.trim());
@@ -378,7 +451,7 @@ export function recordProviderCall(params: {
   } else {
     entry.errorCalls += 1;
     if (params.errorMessage) {
-      entry.lastError = params.errorMessage.slice(0, 140);
+      entry.lastError = redactSecrets(params.errorMessage).slice(0, 140);
     } else if (params.status === 429) {
       entry.lastError = 'Rate limit exceeded (HTTP 429)';
     } else if (params.status > 0) {
@@ -648,7 +721,9 @@ async function probeShodanQuota(): Promise<void> {
       resetsAt: null,
       plan: json.plan ?? null,
       note:
-        typeof json.scan_credits === 'number'
+        json.plan === 'oss' && remaining === 0
+          ? 'OSS free tier (0 query credits; InternetDB handles port/CVE lookups)'
+          : typeof json.scan_credits === 'number'
           ? `Scan credits: ${json.scan_credits.toLocaleString()}`
           : null,
       source: 'live_api',
@@ -662,7 +737,23 @@ async function probeShodanQuota(): Promise<void> {
 async function probeCensysQuota(): Promise<void> {
   const id = process.env.CENSYS_API_ID?.trim();
   const secret = process.env.CENSYS_API_SECRET?.trim();
-  if (!id || !secret) return;
+  if (!secret) return;
+
+  if (secret.startsWith('censys_') || !id) {
+    if (!secret.startsWith('censys_') && !id) return;
+    const entry = state.providers.censys ?? createEmptyProviderState();
+    state.providers.censys = entry;
+    entry.quota = {
+      ...createEmptyQuota(),
+      period: 'Platform API v3',
+      plan: 'Platform PAT',
+      note: 'Connected via Censys Platform v3 Bearer PAT',
+      source: 'live_api',
+      updatedAt: new Date().toISOString(),
+    };
+    return;
+  }
+
   try {
     const res = await fetch('https://search.censys.io/api/v1/account', {
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
@@ -688,7 +779,7 @@ async function probeCensysQuota(): Promise<void> {
         limit,
         period: 'Monthly',
         resetsAt: json.quota.resets_at ?? null,
-        plan: null,
+        plan: 'Legacy v2',
         note: null,
         source: 'live_api',
         updatedAt: new Date().toISOString(),
@@ -699,7 +790,14 @@ async function probeCensysQuota(): Promise<void> {
   }
 }
 
+let lastProbeRunAt = 0;
+
 export async function probeLiveProviderQuotas(): Promise<void> {
+  const now = Date.now();
+  if (now - lastProbeRunAt < PROBE_COOLDOWN_MS && state.probedAt) {
+    return;
+  }
+  lastProbeRunAt = now;
   await Promise.all([
     probeCriminalIpQuota(),
     probeVirusTotalQuota(),
@@ -711,6 +809,7 @@ export async function probeLiveProviderQuotas(): Promise<void> {
 }
 
 export async function resetUsageCounters(): Promise<void> {
+  providerCooldowns.clear();
   const next = createInitialState();
   // Preserve already-known upstream quota snapshots while resetting local call counters
   for (const def of PROVIDER_CATALOG) {

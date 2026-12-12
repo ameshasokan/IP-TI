@@ -36,7 +36,34 @@ export default defineConfig(() => {
     server: {
       host: '0.0.0.0',
       port: 3000,
+      cors: false,
       allowedHosts: true as const,
+      fs: {
+        strict: true,
+        allow: [
+          path.resolve(__dirname, 'index.html'),
+          path.resolve(__dirname, 'src'),
+          path.resolve(__dirname, 'public'),
+          path.resolve(__dirname, 'node_modules'),
+        ],
+        deny: [
+          '.env',
+          '.env.*',
+          '*.{pem,crt,key}',
+          '**/server/**',
+          '**/server.ts',
+          '**/package.json',
+          '**/package-lock.json',
+          '**/bun.lock*',
+          '**/tsconfig.json',
+          '**/vite.config.*',
+          '**/metadata.json',
+          '**/firebase-applet-config.json',
+          '**/firestore.rules',
+          '**/firebase-blueprint.json',
+          '**/.git/**',
+        ],
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

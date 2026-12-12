@@ -166,14 +166,24 @@ async function resolveHostnameDoh(hostname: string): Promise<{ ip: string; ipVer
   const aRes = await fetchJsonSafe<{ Answer?: Array<{ type: number; data: string }> }>(
     `https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=A`
   );
-  const aRecord = aRes.data?.Answer?.find((ans) => ans.type === 1 && IPV4_REGEX.test(ans.data));
-  if (aRecord) return { ip: aRecord.data, ipVersion: 4 };
+  const aRecords = (aRes.data?.Answer ?? []).filter(
+    (ans) => ans.type === 1 && IPV4_REGEX.test(ans.data)
+  );
+  if (aRecords.length > 0) {
+    const reservedA = aRecords.find((ans) => classifyReservedIpClient(ans.data).isReserved);
+    return { ip: (reservedA ?? aRecords[0]).data, ipVersion: 4 };
+  }
 
   const aaaaRes = await fetchJsonSafe<{ Answer?: Array<{ type: number; data: string }> }>(
     `https://dns.google/resolve?name=${encodeURIComponent(hostname)}&type=AAAA`
   );
-  const aaaaRecord = aaaaRes.data?.Answer?.find((ans) => ans.type === 28 && IPV6_REGEX.test(ans.data));
-  if (aaaaRecord) return { ip: aaaaRecord.data, ipVersion: 6 };
+  const aaaaRecords = (aaaaRes.data?.Answer ?? []).filter(
+    (ans) => ans.type === 28 && IPV6_REGEX.test(ans.data)
+  );
+  if (aaaaRecords.length > 0) {
+    const reservedAaaa = aaaaRecords.find((ans) => classifyReservedIpClient(ans.data).isReserved);
+    return { ip: (reservedAaaa ?? aaaaRecords[0]).data, ipVersion: 6 };
+  }
 
   throw new Error(`Could not resolve hostname "${hostname}" to an IP address.`);
 }
@@ -306,12 +316,42 @@ function parseLocCoords(loc: string | undefined): { lat: number | null; lon: num
   return { lat: null, lon: null };
 }
 
-function extractRdapDetails(rdap: Record<string, unknown> | null) {
+function formatVcardAddress(field: unknown): string | null {
+  if (!Array.isArray(field)) return null;
+  const params = field[1] as Record<string, unknown> | undefined;
+  if (params && typeof params.label === 'string' && params.label.trim()) {
+    return params.label
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (Array.isArray(field[3])) {
+    const parts = (field[3] as Array<unknown>)
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      .map((p) => p.trim());
+    if (parts.length > 0) return parts.join(', ');
+  }
+  return null;
+}
+
+function extractRdapDetails(rdap: Record<string, unknown> | null, ip: string) {
+  const defaultUrl = `https://rdap.arin.net/registry/ip/${encodeURIComponent(ip)}`;
   if (!rdap) {
     return {
       rir: null,
+      whoisServer: null,
       handle: null,
+      parentHandle: null,
       name: null,
+      type: null,
+      country: null,
+      org: null,
+      address: null,
+      registeredAt: null,
+      updatedAt: null,
+      remarks: [] as string[],
+      url: defaultUrl,
       range: null,
       cidrs: [] as string[],
       status: [] as string[],
@@ -320,7 +360,10 @@ function extractRdapDetails(rdap: Record<string, unknown> | null) {
   }
 
   const handle = typeof rdap.handle === 'string' ? rdap.handle : null;
+  const parentHandle = typeof rdap.parentHandle === 'string' ? rdap.parentHandle : null;
   const name = typeof rdap.name === 'string' ? rdap.name : null;
+  const type = typeof rdap.type === 'string' ? rdap.type : null;
+  const country = typeof rdap.country === 'string' ? rdap.country : null;
   const start = typeof rdap.startAddress === 'string' ? rdap.startAddress : null;
   const end = typeof rdap.endAddress === 'string' ? rdap.endAddress : null;
   const range = start && end ? `${start} – ${end}` : null;
@@ -340,34 +383,125 @@ function extractRdapDetails(rdap: Record<string, unknown> | null) {
     ? rdap.status.filter((s): s is string => typeof s === 'string')
     : [];
 
+  const port43Raw = typeof rdap.port43 === 'string' && rdap.port43.trim() ? rdap.port43.trim() : null;
+  const port43 = (port43Raw ?? '').toLowerCase();
   let rir: string | null = null;
-  const port43 = typeof rdap.port43 === 'string' ? rdap.port43.toLowerCase() : '';
   if (port43.includes('arin')) rir = 'ARIN';
   else if (port43.includes('ripe')) rir = 'RIPE NCC';
   else if (port43.includes('apnic')) rir = 'APNIC';
   else if (port43.includes('lacnic')) rir = 'LACNIC';
   else if (port43.includes('afrinic')) rir = 'AFRINIC';
 
-  let abuseEmail: string | null = null;
-  const walkEntities = (entities: unknown) => {
-    if (!Array.isArray(entities) || abuseEmail) return;
-    for (const ent of entities as Array<Record<string, unknown>>) {
-      const roles = Array.isArray(ent.roles) ? ent.roles : [];
-      const vcard = ent.vcardArray;
-      if (roles.includes('abuse') && Array.isArray(vcard) && Array.isArray(vcard[1])) {
-        for (const field of vcard[1] as Array<unknown>) {
-          if (Array.isArray(field) && field[0] === 'email' && typeof field[3] === 'string') {
-            abuseEmail = field[3];
-            return;
+  let registeredAt: string | null = null;
+  let updatedAt: string | null = null;
+  if (Array.isArray(rdap.events)) {
+    for (const ev of rdap.events as Array<Record<string, unknown>>) {
+      const action = typeof ev.eventAction === 'string' ? ev.eventAction.toLowerCase() : '';
+      const date = typeof ev.eventDate === 'string' ? ev.eventDate : null;
+      if (!date) continue;
+      if (action === 'registration' && !registeredAt) registeredAt = date;
+      if ((action === 'last changed' || action === 'last update') && !updatedAt) updatedAt = date;
+    }
+  }
+
+  const remarks: string[] = [];
+  if (Array.isArray(rdap.remarks)) {
+    for (const rem of rdap.remarks as Array<Record<string, unknown>>) {
+      if (Array.isArray(rem.description)) {
+        for (const line of rem.description) {
+          if (
+            typeof line === 'string' &&
+            line.trim() &&
+            !/^geofeed\s/i.test(line.trim()) &&
+            line.trim().length <= 200
+          ) {
+            remarks.push(line.trim());
           }
         }
       }
+    }
+  }
+
+  let rdapUrl: string | null = defaultUrl;
+  if (Array.isArray(rdap.links)) {
+    const selfLink = (rdap.links as Array<Record<string, unknown>>).find(
+      (l) => l.rel === 'self' && typeof l.href === 'string' && l.href.startsWith('https://')
+    );
+    if (selfLink && typeof selfLink.href === 'string') {
+      rdapUrl = selfLink.href;
+    }
+  }
+
+  let abuseEmail: string | null = null;
+  let orgName: string | null = null;
+  let orgFallback: string | null = null;
+  let orgAddress: string | null = null;
+
+  const walkEntities = (entities: unknown) => {
+    if (!Array.isArray(entities)) return;
+    for (const ent of entities as Array<Record<string, unknown>>) {
+      const roles = Array.isArray(ent.roles)
+        ? ent.roles.filter((r): r is string => typeof r === 'string')
+        : [];
+      const vcard = ent.vcardArray;
+      const fields = Array.isArray(vcard) && Array.isArray(vcard[1]) ? (vcard[1] as Array<unknown>) : [];
+
+      let fn: string | null = null;
+      let kind: string | null = null;
+      let adr: string | null = null;
+
+      for (const field of fields) {
+        if (!Array.isArray(field)) continue;
+        if (field[0] === 'fn' && typeof field[3] === 'string' && field[3].trim()) {
+          fn = field[3].trim();
+        } else if (field[0] === 'kind' && typeof field[3] === 'string') {
+          kind = field[3].trim().toLowerCase();
+        } else if (field[0] === 'adr' && !adr) {
+          adr = formatVcardAddress(field);
+        } else if (field[0] === 'email' && typeof field[3] === 'string' && !abuseEmail) {
+          const emailParams = field[1] as Record<string, unknown> | undefined;
+          const isAbuseTyped =
+            typeof emailParams?.type === 'string' && emailParams.type.toLowerCase() === 'abuse';
+          if (roles.includes('abuse') || isAbuseTyped) {
+            abuseEmail = field[3].trim();
+          }
+        }
+      }
+
+      if (roles.includes('registrant') && fn) {
+        if (kind === 'org' && !orgName) {
+          orgName = fn;
+          if (adr) orgAddress = adr;
+        } else if (!orgFallback) {
+          orgFallback = fn;
+          if (adr && !orgAddress) orgAddress = adr;
+        }
+      }
+
       if (ent.entities) walkEntities(ent.entities);
     }
   };
   walkEntities(rdap.entities);
 
-  return { rir, handle, name, range, cidrs, status, abuseEmail };
+  return {
+    rir,
+    whoisServer: port43Raw,
+    handle,
+    parentHandle,
+    name,
+    type,
+    country,
+    org: orgName ?? orgFallback,
+    address: orgAddress,
+    registeredAt,
+    updatedAt,
+    remarks: Array.from(new Set(remarks)).slice(0, 4),
+    url: rdapUrl,
+    range,
+    cidrs,
+    status,
+    abuseEmail,
+  };
 }
 
 /**
@@ -394,8 +528,30 @@ export async function lookupMyIpClient(): Promise<string> {
 }
 
 export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIntelligenceReport> {
-  const cleaned = rawInput.trim().replace(/^https?:\/\//i, '').split('/')[0].trim();
-  if (!cleaned || cleaned.length > 253) {
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.length > 512 || /[\u0000-\u001F\u007F\s@?#]/.test(trimmed)) {
+    throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
+  }
+
+  let cleaned = trimmed;
+  if (/^https?:\/\//i.test(cleaned)) {
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.username || parsed.password || parsed.port) {
+        throw new Error('Provide an IP address or hostname without credentials or port.');
+      }
+      cleaned = parsed.hostname;
+    } catch (err) {
+      if (err instanceof Error && /without credentials/i.test(err.message)) {
+        throw err;
+      }
+      throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
+    }
+  } else {
+    cleaned = cleaned.split('/')[0].trim();
+  }
+
+  if (!cleaned || cleaned.length > 253 || cleaned.includes('%')) {
     throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
   }
 
@@ -409,6 +565,10 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
   const detected = detectIpVersion(unwrapped);
   if (detected === 4 || detected === 6) {
     ipVersion = detected;
+  } else if (unwrapped.toLowerCase() === 'localhost') {
+    ip = '127.0.0.1';
+    ipVersion = 4;
+    resolvedFromHostname = 'localhost';
   } else if (HOSTNAME_REGEX.test(unwrapped)) {
     const resolved = await resolveHostnameDoh(unwrapped);
     ip = resolved.ip;
@@ -488,8 +648,25 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
         announcedPrefix: reserved.range,
         abuseEmail: null,
         rir: 'IANA Special-Purpose Registry',
+        whoisServer: null,
+        whoisComUrl: null,
+        whoisDescr: [],
+        whoisMaintainer: null,
+        whoisTechContacts: [],
+        whoisGeofeedUrl: null,
+        whoisRawRecord: null,
+        domainWhois: null,
         rdapHandle: null,
+        rdapParentHandle: null,
         rdapName: reserved.range,
+        rdapType: 'Special-Purpose Range',
+        rdapCountry: null,
+        rdapOrg: null,
+        rdapAddress: null,
+        rdapRegisteredAt: null,
+        rdapUpdatedAt: null,
+        rdapRemarks: reserved.reason ? [reserved.reason] : [],
+        rdapUrl: null,
         rdapRange: reserved.range,
         rdapCidrs: reserved.range ? [reserved.range] : [],
         rdapStatus: ['reserved'],
@@ -701,7 +878,7 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
     vpnOperator: null,
   };
 
-  const rdapInfo = extractRdapDetails(rdapRes.ok ? rdapRes.data : null);
+  const rdapInfo = extractRdapDetails(rdapRes.ok ? rdapRes.data : null, ip);
   const ripeAsns = ripeNetRes.ok ? ripeNetRes.data?.data?.asns ?? [] : [];
   const ripePrefix = ripeNetRes.ok ? ripeNetRes.data?.data?.prefix ?? null : null;
   const ripeAbuse = ripeAbuseRes.ok ? ripeAbuseRes.data?.data?.abuse_contacts?.[0] ?? null : null;
@@ -713,14 +890,36 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
       (typeof iwConn.asn === 'number' && iwConn.asn > 0 ? `AS${iwConn.asn}` : null) ??
       (ripeAsns[0] ? `AS${ripeAsns[0]}` : null),
     asName: null,
-    org: iaIs?.company ?? iiOrg.orgName ?? (typeof iwConn.org === 'string' ? iwConn.org : null) ?? rdapInfo.name,
+    org:
+      iaIs?.company ??
+      iiOrg.orgName ??
+      (typeof iwConn.org === 'string' ? iwConn.org : null) ??
+      rdapInfo.org ??
+      rdapInfo.name,
     isp: (typeof iwConn.isp === 'string' ? iwConn.isp : null) ?? iiOrg.orgName,
     domain: typeof iwConn.domain === 'string' && iwConn.domain ? iwConn.domain : null,
     announcedPrefix: ripePrefix ?? rdapInfo.cidrs[0] ?? null,
     abuseEmail: ripeAbuse ?? rdapInfo.abuseEmail,
     rir: rdapInfo.rir,
+    whoisServer: rdapInfo.whoisServer,
+    whoisComUrl: `https://www.whois.com/whois/${encodedIp}`,
+    whoisDescr: [],
+    whoisMaintainer: null,
+    whoisTechContacts: [],
+    whoisGeofeedUrl: null,
+    whoisRawRecord: null,
+    domainWhois: null,
     rdapHandle: rdapInfo.handle,
+    rdapParentHandle: rdapInfo.parentHandle,
     rdapName: rdapInfo.name,
+    rdapType: rdapInfo.type,
+    rdapCountry: rdapInfo.country,
+    rdapOrg: rdapInfo.org,
+    rdapAddress: rdapInfo.address,
+    rdapRegisteredAt: rdapInfo.registeredAt,
+    rdapUpdatedAt: rdapInfo.updatedAt,
+    rdapRemarks: rdapInfo.remarks,
+    rdapUrl: rdapInfo.url,
     rdapRange: rdapInfo.range,
     rdapCidrs: rdapInfo.cidrs,
     rdapStatus: rdapInfo.status,
@@ -791,10 +990,31 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
   const dnsblListed = dnsblChecks.filter((c) => c.status === 'listed');
   const highExposurePorts = openPorts.filter((p) => p.exposure === 'high');
 
+  const clientOtxScore = otxRes.ok
+    ? otxPulseCount > 0 && !otxValidatedBenign
+      ? Math.min(90, 10 + otxPulseCount * 10)
+      : 0
+    : null;
+  const clientDnsblScore =
+    dnsblListed.length > 0 ? Math.min(95, 45 + dnsblListed.length * 20) : null;
+  const clientScore =
+    clientOtxScore !== null && clientDnsblScore !== null
+      ? Math.max(clientOtxScore, clientDnsblScore)
+      : clientOtxScore ?? clientDnsblScore;
+
   const reputation: ReputationSummary = {
-    riskScore: null,
-    riskSource: null,
-    riskLevel: dnsblListed.length >= 2 ? 'high' : dnsblListed.length === 1 ? 'moderate' : 'low',
+    riskScore: clientScore,
+    riskSource: otxRes.ok ? 'AlienVault OTX' : dnsblListed.length > 0 ? 'DNSBL' : null,
+    riskLevel:
+      clientScore === null
+        ? 'unknown'
+        : clientScore >= 80
+        ? 'critical'
+        : clientScore >= 60
+        ? 'high'
+        : clientScore >= 30
+        ? 'moderate'
+        : 'low',
     isAbuser: dnsblListed.length > 0,
     isScanner: false,
     isCompromised: lowerTags.includes('compromised'),
@@ -813,6 +1033,9 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
     reasons.push(`${vulnerabilities.length} associated CVE(s) mapped to observed service banners`);
   }
 
+  const hasCleanTrustedProfile =
+    otxValidatedBenign && dnsblListed.length === 0 && !reputation.isCompromised;
+
   const verdict: ThreatVerdict =
     dnsblListed.length >= 2 || lowerTags.includes('compromised')
       ? {
@@ -828,19 +1051,19 @@ export async function lookupIpIntelligenceClient(rawInput: string): Promise<IpIn
           summary: 'IP belongs to anonymizing infrastructure.',
           reasons,
         }
-      : otxPulseCount > 0 && !otxValidatedBenign
-      ? {
-          level: 'elevated',
-          label: 'Elevated Exposure',
-          summary: 'Threat intelligence pulses or exposed services detected.',
-          reasons,
-        }
-      : otxValidatedBenign || isAnycast
+      : hasCleanTrustedProfile || (isAnycast && dnsblListed.length === 0 && otxPulseCount === 0)
       ? {
           level: 'benign_service',
           label: 'Verified Infrastructure',
           summary: 'Associated with recognized public infrastructure.',
           reasons: reasons.length > 0 ? reasons : ['Clean reputation across queried feeds'],
+        }
+      : (otxPulseCount > 0 && !otxValidatedBenign) || highExposurePorts.length > 0 || vulnerabilities.length > 0
+      ? {
+          level: 'elevated',
+          label: 'Elevated Exposure',
+          summary: 'Threat intelligence pulses or exposed services detected.',
+          reasons,
         }
       : {
           level: 'clean',

@@ -8,16 +8,17 @@ interface RawJsonPanelProps {
 }
 
 export function RawJsonPanel({ report, onDownload }: RawJsonPanelProps) {
-  const [copied, setCopied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const formattedJson = JSON.stringify(report, null, 2);
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(formattedJson);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      setCopyStatus('copied');
+      window.setTimeout(() => setCopyStatus('idle'), 1800);
     } catch {
-      // Clipboard unavailable
+      setCopyStatus('failed');
+      window.setTimeout(() => setCopyStatus('idle'), 2000);
     }
   };
 
@@ -32,7 +33,7 @@ export function RawJsonPanel({ report, onDownload }: RawJsonPanelProps) {
             JSON Response Payload
           </h2>
           <p className="text-xs font-mono text-slate-500 dark:text-zinc-400">
-            GET /api/lookup?target={report.ip}
+            GET /api/lookup?target={encodeURIComponent(report.queriedInput || report.ip)}
           </p>
         </div>
 
@@ -42,10 +43,15 @@ export function RawJsonPanel({ report, onDownload }: RawJsonPanelProps) {
             onClick={handleCopy}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#18181B] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer whitespace-nowrap"
           >
-            {copied ? (
+            {copyStatus === 'copied' ? (
               <>
                 <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>Copied</span>
+              </>
+            ) : copyStatus === 'failed' ? (
+              <>
+                <Copy className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span>Copy failed</span>
               </>
             ) : (
               <>

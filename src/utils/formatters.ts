@@ -55,7 +55,7 @@ export function isSafeExternalUrl(url: string | null | undefined): boolean {
   if (!url) return false;
   try {
     const parsed = new URL(url);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    return parsed.protocol === 'https:';
   } catch {
     return false;
   }
@@ -75,6 +75,12 @@ export function buildMarkdownBrief(report: IpIntelligenceReport): string {
     `- **Privacy Flags**: VPN=${report.privacy.isVpn ? 'Yes' : 'No'}${report.privacy.vpnOperator?.name ? ` (${report.privacy.vpnOperator.name})` : ''} · Proxy=${report.privacy.isProxy ? 'Yes' : 'No'} · Tor=${report.privacy.isTor ? 'Yes' : 'No'} · Hosting=${report.privacy.isHosting ? 'Yes' : 'No'} · Mobile=${report.privacy.isMobile ? 'Yes' : 'No'}`,
     `- **Queried At**: ${formatDateTimeUtc(report.queriedAt)}`,
     `- **Network**: ${report.network.asn ?? 'N/A'} · ${report.network.org ?? report.network.isp ?? 'Unknown Org'} (${report.network.announcedPrefix ?? 'No BGP prefix'})`,
+    `- **WHOIS / RDAP**: ${report.network.rir ?? 'Unknown RIR'}${report.network.whoisServer ? ` (${report.network.whoisServer})` : ''} · Registrant: ${report.network.rdapOrg ?? report.network.rdapName ?? 'N/A'} · Range: ${report.network.rdapRange ?? 'N/A'}${report.network.whoisComUrl ? ` · ${report.network.whoisComUrl}` : ''}`,
+    ...(report.network.domainWhois
+      ? [
+          `- **Domain WHOIS (${report.network.domainWhois.domain})**: Registrar ${report.network.domainWhois.registrar ?? 'N/A'} · Registered ${report.network.domainWhois.registeredOn ?? 'N/A'} · Expires ${report.network.domainWhois.expiresOn ?? 'N/A'} · ${report.network.domainWhois.whoisComUrl}`,
+        ]
+      : []),
     `- **Geolocation**: ${locationParts.length > 0 ? locationParts.join(', ') : 'Unavailable'} (${formatCoordinates(report.geolocation.latitude, report.geolocation.longitude)})`,
     `- **Open Ports (${report.openPorts.length})**: ${report.openPorts.length > 0 ? report.openPorts.map((p) => `${p.port}/${p.service}`).join(', ') : 'None indexed'}`,
     `- **Known CVEs**: ${report.vulnerabilities.length}`,
@@ -125,7 +131,7 @@ export function downloadFile(content: string, filename: string, mimeType: string
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function escapeCsvCell(value: string | number | null | undefined): string {
@@ -158,6 +164,21 @@ export function buildReportCsv(report: IpIntelligenceReport): string {
     ['Network', 'ISP', report.network.isp, report.network.domain],
     ['Network', 'BGP Prefix', report.network.announcedPrefix, report.network.rir],
     ['Network', 'Abuse Contact', report.network.abuseEmail, report.network.rdapHandle],
+    ['WHOIS', 'WHOIS Server', report.network.whoisServer, report.network.rdapType],
+    ['WHOIS', 'Registrant Org', report.network.rdapOrg, report.network.rdapAddress],
+    ['WHOIS', 'IP Range', report.network.rdapRange, report.network.rdapCidrs.join(' ')],
+    ['WHOIS', 'Registration Dates', report.network.rdapRegisteredAt, report.network.rdapUpdatedAt],
+    ['WHOIS', 'Whois.com Reference', report.network.whoisComUrl, report.network.whoisMaintainer],
+    ...(report.network.domainWhois
+      ? [
+          [
+            'Domain WHOIS',
+            report.network.domainWhois.domain,
+            report.network.domainWhois.registrar,
+            `Reg: ${report.network.domainWhois.registeredOn ?? ''} | Exp: ${report.network.domainWhois.expiresOn ?? ''} | ${report.network.domainWhois.whoisComUrl}`,
+          ],
+        ]
+      : []),
   ];
 
   for (const port of report.openPorts) {

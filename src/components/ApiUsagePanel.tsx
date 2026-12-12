@@ -50,7 +50,7 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<ProviderFilter>('active');
 
-  const fetchUsage = useCallback(async (probe = false) => {
+  const fetchUsage = useCallback(async (probe = false, signal?: AbortSignal) => {
     if (probe) {
       setProbing(true);
     } else {
@@ -59,7 +59,7 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
     setError(null);
     try {
       const url = probe ? '/api/usage?probe=1' : '/api/usage';
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      const res = await fetch(url, { headers: { Accept: 'application/json' }, signal });
       const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok || !contentType.includes('application/json')) {
         throw new Error('Unable to load API usage metrics from server.');
@@ -67,16 +67,21 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
       const data = (await res.json()) as ApiUsageSnapshot;
       setSnapshot(data);
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : 'Failed to load API usage.');
     } finally {
-      setLoading(false);
-      setProbing(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+        setProbing(false);
+      }
     }
   }, []);
 
   // Load with live quota probe on first visit so keyed credit balances appear immediately
   useEffect(() => {
-    void fetchUsage(true);
+    const controller = new AbortController();
+    void fetchUsage(true, controller.signal);
+    return () => controller.abort();
   }, [fetchUsage]);
 
   const handleReset = async () => {
@@ -85,7 +90,10 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
     try {
       const res = await fetch('/api/usage/reset', {
         method: 'POST',
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          'X-Requested-With': 'MY-TI-Client',
+        },
       });
       if (!res.ok) throw new Error('Unable to reset API usage counters.');
       const data = (await res.json()) as ApiUsageSnapshot;
@@ -172,8 +180,8 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
 
         {/* 4-Column Usage KPI Strip */}
         {snapshot && (
-          <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-zinc-800/80 border-t border-slate-200 dark:border-zinc-800/80 bg-slate-50/70 dark:bg-[#060608]">
-            <div className="px-4 py-3">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-px border-t border-slate-200 dark:border-zinc-800/80 bg-slate-200 dark:bg-zinc-800/80">
+            <div className="px-4 py-3 bg-slate-50 dark:bg-[#060608]">
               <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
                 Total IP Lookups
               </p>
@@ -185,7 +193,7 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
               </p>
             </div>
 
-            <div className="px-4 py-3">
+            <div className="px-4 py-3 bg-slate-50 dark:bg-[#060608]">
               <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
                 Outbound API Calls
               </p>
@@ -203,7 +211,7 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
               </p>
             </div>
 
-            <div className="px-4 py-3">
+            <div className="px-4 py-3 bg-slate-50 dark:bg-[#060608]">
               <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
                 Cache API Savings
               </p>
@@ -219,7 +227,7 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
               </p>
             </div>
 
-            <div className="px-4 py-3">
+            <div className="px-4 py-3 bg-slate-50 dark:bg-[#060608]">
               <p className="text-[11px] font-medium text-slate-500 dark:text-zinc-400">
                 Keyed Engines Active
               </p>
@@ -432,7 +440,11 @@ export function ApiUsagePanel({ onInspectIp }: ApiUsagePanelProps) {
                         <td className="py-2.5 px-3 whitespace-nowrap">
                           {entry.lastError ? (
                             <span
-                              className="inline-flex items-center gap-1 text-red-700 dark:text-red-400 font-medium truncate max-w-[160px]"
+                              className={`inline-flex items-center gap-1 font-medium truncate max-w-[180px] ${
+                                /429|rate.?limit|quota|membership|oss/i.test(entry.lastError)
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-red-700 dark:text-red-400'
+                              }`}
                               title={entry.lastError}
                             >
                               <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

@@ -1,8 +1,13 @@
 import type {
   ProviderEngineResult,
+  ProviderQuotaInfo,
   PulsediveReport,
 } from '../src/types/threatIntel.ts';
-import { recordProviderCall } from './apiUsage.ts';
+import {
+  getProviderCooldown,
+  recordProviderCall,
+  setProviderCooldown,
+} from './apiUsage.ts';
 
 const USER_AGENT = 'MY-TI-Workbench/1.0';
 const FETCH_TIMEOUT_MS = 6500;
@@ -38,11 +43,39 @@ export interface ProviderEnrichmentSignals {
   };
 }
 
+function parseRetryAfterMs(headers: Headers): number {
+  const retryAfter = headers.get('retry-after');
+  if (retryAfter) {
+    const secs = Number(retryAfter);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(300_000, Math.max(15_000, secs * 1000));
+    }
+  }
+  return 60_000;
+}
+
 async function fetchJsonAuth<T>(
   providerId: string,
   url: string,
   headers: Record<string, string> = {}
-): Promise<{ ok: boolean; status: number; data: T | null }> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  data: T | null;
+  skippedByCooldown?: boolean;
+  cooldownReason?: string;
+}> {
+  const activeCooldown = getProviderCooldown(providerId);
+  if (activeCooldown) {
+    return {
+      ok: false,
+      status: activeCooldown.status,
+      data: null,
+      skippedByCooldown: true,
+      cooldownReason: activeCooldown.reason,
+    };
+  }
+
   const startedAt = Date.now();
   try {
     const res = await fetch(url, {
@@ -62,15 +95,39 @@ async function fetchJsonAuth<T>(
       parsed = null;
     }
 
-    // Detect API-level errors returned inside HTTP 200 JSON (e.g. IPQS / Criminal IP / Pulsedive)
+    // Detect API-level errors or benign "not found / restricted" statuses
     const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
     let effectiveOk = res.ok;
     let errorMessage: string | null = null;
+    let quotaOverride: Partial<ProviderQuotaInfo> | undefined;
+
     if (providerId === 'pulsedive' && (res.status === 404 || obj?.error === 'Indicator not found.')) {
+      effectiveOk = true;
+    } else if (
+      providerId === 'criminalip' &&
+      res.status === 403 &&
+      typeof obj?.message === 'string' &&
+      /restricted/i.test(obj.message)
+    ) {
       effectiveOk = true;
     } else if (providerId === 'ipqs' && obj && obj.success === false) {
       effectiveOk = false;
-      errorMessage = typeof obj.message === 'string' ? obj.message : 'IPQS request rejected';
+      const msg = typeof obj.message === 'string' ? obj.message : 'IPQS request rejected';
+      errorMessage = msg;
+      if (/exceeded.*quota/i.test(msg)) {
+        const match = /quota of\s+(\d+)\s+per\s+(\w+)/i.exec(msg);
+        const parsedLimit = match ? Number.parseInt(match[1], 10) : 35;
+        const parsedPeriod = match ? `Per ${match[2].toLowerCase()}` : 'Daily';
+        quotaOverride = {
+          limit: parsedLimit,
+          used: parsedLimit,
+          remaining: 0,
+          period: parsedPeriod,
+          source: 'live_api',
+          note: `${parsedPeriod} quota (${parsedLimit}) exhausted; paused briefly`,
+        };
+        setProviderCooldown(providerId, 10 * 60_000, 'Daily quota exhausted', 429);
+      }
     } else if (
       providerId === 'criminalip' &&
       obj &&
@@ -78,9 +135,23 @@ async function fetchJsonAuth<T>(
       obj.status !== 200
     ) {
       effectiveOk = false;
-      errorMessage = typeof obj.message === 'string' ? obj.message : `Criminal IP status ${obj.status}`;
-    } else if (!res.ok && obj && typeof obj.message === 'string') {
-      errorMessage = obj.message;
+      errorMessage =
+        typeof obj.message === 'string' ? obj.message : `Criminal IP status ${obj.status}`;
+    } else if (!res.ok) {
+      if (typeof obj?.message === 'string') {
+        errorMessage = obj.message;
+      } else if (typeof obj?.error === 'string') {
+        errorMessage = obj.error;
+      }
+    }
+
+    if (res.status === 429) {
+      setProviderCooldown(
+        providerId,
+        parseRetryAfterMs(res.headers),
+        'Rate limited (HTTP 429)',
+        429
+      );
     }
 
     recordProviderCall({
@@ -90,6 +161,7 @@ async function fetchJsonAuth<T>(
       latencyMs,
       headers: res.headers,
       errorMessage,
+      quotaOverride,
     });
 
     return { ok: res.ok, status: res.status, data: parsed };
@@ -127,7 +199,8 @@ function normalizePulsediveVerdict(
 }
 
 export async function queryAdditionalProviders(
-  ip: string
+  ip: string,
+  ipVersion: 4 | 6
 ): Promise<ProviderEnrichmentSignals> {
   const encodedIp = encodeURIComponent(ip);
   const pulsediveUrl = `https://pulsedive.com/indicator/?ioc=${encodeURIComponent(toBase64UrlSafe(ip))}`;
@@ -136,17 +209,10 @@ export async function queryAdditionalProviders(
   const vtKey = process.env.VIRUSTOTAL_API_KEY?.trim() || '';
   const criminalKey = process.env.CRIMINALIP_API_KEY?.trim() || '';
   const ipqsKey = process.env.IPQS_API_KEY?.trim() || '';
-  const pulsediveKey = process.env.PULSEDIVE_API_KEY?.trim() || '';
   const censysId = process.env.CENSYS_API_ID?.trim() || '';
   const censysSecret = process.env.CENSYS_API_SECRET?.trim() || '';
-
-  const outboundCalls =
-    (abuseKey ? 1 : 0) +
-    (vtKey ? 1 : 0) +
-    (criminalKey ? 1 : 0) +
-    (ipqsKey ? 1 : 0) +
-    1 + // Pulsedive
-    (censysId && censysSecret ? 1 : 0);
+  const censysUseV3Pat = Boolean(censysSecret && (censysSecret.startsWith('censys_') || !censysId));
+  const censysConfigured = Boolean((censysId && censysSecret) || censysSecret.startsWith('censys_'));
 
   const [abuseRes, vtRes, criminalRes, ipqsRes, pulsediveRes, censysRes] =
     await Promise.all([
@@ -191,10 +257,11 @@ export async function queryAdditionalProviders(
           })
         : Promise.resolve(null),
 
-      // 3. Criminal IP
-      criminalKey
+      // 3. Criminal IP (v1 asset summary supports IPv4 only)
+      criminalKey && ipVersion === 4
         ? fetchJsonAuth<{
             status?: number;
+            message?: string;
             score?: { inbound?: string; outbound?: string };
             issues?: {
               is_vpn?: boolean;
@@ -239,7 +306,7 @@ export async function queryAdditionalProviders(
           )
         : Promise.resolve(null),
 
-      // 5. Pulsedive (works live free without key, and supports optional key)
+      // 5. Pulsedive (live public API without key)
       fetchJsonAuth<{
         error?: string;
         risk?: string;
@@ -248,26 +315,46 @@ export async function queryAdditionalProviders(
         threats?: Array<{ name?: string; category?: string; risk?: string }>;
         feeds?: Array<{ name?: string; organization?: string; category?: string }>;
         riskfactors?: Array<{ description?: string; risk?: string }>;
-      }>(
-        'pulsedive',
-        pulsediveKey
-          ? `https://pulsedive.com/api/info.php?indicator=${encodedIp}&key=${encodeURIComponent(pulsediveKey)}`
-          : `https://pulsedive.com/api/info.php?indicator=${encodedIp}`
-      ),
+      }>('pulsedive', `https://pulsedive.com/api/info.php?indicator=${encodedIp}`),
 
-      // 6. Censys Search API v2
-      censysId && censysSecret
-        ? fetchJsonAuth<{
-            result?: {
-              services?: Array<{ port?: number; service_name?: string; transport_protocol?: string }>;
-              operating_system?: { product?: string };
-              labels?: string[];
-            };
-          }>('censys', `https://search.censys.io/api/v2/hosts/${encodedIp}`, {
-            Authorization: `Basic ${Buffer.from(`${censysId}:${censysSecret}`).toString('base64')}`,
-          })
+      // 6. Censys Platform API v3 (PAT) or legacy Search API v2 (Basic)
+      censysConfigured
+        ? censysUseV3Pat
+          ? fetchJsonAuth<{
+              result?: {
+                resource?: {
+                  services?: Array<{
+                    port?: number;
+                    protocol?: string;
+                    service_name?: string;
+                    transport_protocol?: string;
+                  }>;
+                  operating_system?: { product?: string };
+                  labels?: string[];
+                };
+              };
+            }>('censys', `https://api.platform.censys.io/v3/global/asset/host/${encodedIp}`, {
+              Authorization: `Bearer ${censysSecret}`,
+            })
+          : fetchJsonAuth<{
+              result?: {
+                services?: Array<{ port?: number; service_name?: string; transport_protocol?: string }>;
+                operating_system?: { product?: string };
+                labels?: string[];
+              };
+            }>('censys', `https://search.censys.io/api/v2/hosts/${encodedIp}`, {
+              Authorization: `Basic ${Buffer.from(`${censysId}:${censysSecret}`).toString('base64')}`,
+            })
         : Promise.resolve(null),
     ]);
+
+  const outboundCalls =
+    (abuseRes && !abuseRes.skippedByCooldown ? 1 : 0) +
+    (vtRes && !vtRes.skippedByCooldown ? 1 : 0) +
+    (criminalRes && !criminalRes.skippedByCooldown ? 1 : 0) +
+    (ipqsRes && !ipqsRes.skippedByCooldown ? 1 : 0) +
+    (!pulsediveRes.skippedByCooldown ? 1 : 0) +
+    (censysRes && !censysRes.skippedByCooldown ? 1 : 0);
 
   let isVpn = false;
   let isProxy = false;
@@ -471,6 +558,34 @@ export async function queryAdditionalProviders(
           : `Inbound: ${d.score?.inbound ?? 'Safe'} · Outbound: ${d.score?.outbound ?? 'Safe'}`,
       highlights: flags,
     };
+  } else if (ipVersion !== 4) {
+    criminalip = {
+      id: 'criminalip',
+      name: 'Criminal IP',
+      website: 'https://www.criminalip.io/',
+      lookupUrl: `https://www.criminalip.io/asset/report/${encodedIp}`,
+      status: 'unavailable',
+      verdict: 'unobserved',
+      score: null,
+      summary: 'Criminal IP v1 summary API supports IPv4 addresses only.',
+      highlights: [],
+    };
+  } else if (
+    criminalRes?.status === 403 &&
+    typeof criminalRes.data?.message === 'string' &&
+    /restricted/i.test(criminalRes.data.message)
+  ) {
+    criminalip = {
+      id: 'criminalip',
+      name: 'Criminal IP',
+      website: 'https://www.criminalip.io/',
+      lookupUrl: `https://www.criminalip.io/asset/report/${encodedIp}`,
+      status: 'live',
+      verdict: 'unobserved',
+      score: 'Restricted IP',
+      summary: 'Protected or restricted public infrastructure IP in Criminal IP.',
+      highlights: ['Restricted Scope'],
+    };
   } else {
     criminalip = {
       id: 'criminalip',
@@ -480,7 +595,7 @@ export async function queryAdditionalProviders(
       status: 'unavailable',
       verdict: 'unobserved',
       score: null,
-      summary: 'Criminal IP API returned an error or rate limit.',
+      summary: criminalRes?.cooldownReason || 'Criminal IP API returned an error or rate limit.',
       highlights: [],
     };
   }
@@ -661,15 +776,14 @@ export async function queryAdditionalProviders(
       status: 'unavailable',
       verdict: 'unobserved',
       score: null,
-      summary: 'Pulsedive public API rate-limited; configure PULSEDIVE_API_KEY or open portal.',
+      summary: 'Pulsedive public API rate-limited or unavailable; open portal directly.',
       highlights: [],
-      secretName: 'PULSEDIVE_API_KEY',
     };
   }
 
-  // Parse Censys
+  // Parse Censys (Platform API v3 PAT or legacy Search API v2)
   let censys: ProviderEngineResult;
-  if (!censysId || !censysSecret) {
+  if (!censysConfigured) {
     censys = {
       id: 'censys',
       name: 'Censys',
@@ -678,12 +792,32 @@ export async function queryAdditionalProviders(
       status: 'needs_key',
       verdict: 'unconfigured',
       score: null,
-      summary: 'Configure CENSYS_API_ID & CENSYS_API_SECRET for live host service & TLS banners.',
+      summary: 'Configure CENSYS_API_SECRET (PAT) or CENSYS_API_ID & CENSYS_API_SECRET for host service & TLS telemetry.',
       highlights: [],
-      secretName: 'CENSYS_API_ID / CENSYS_API_SECRET',
+      secretName: 'CENSYS_API_SECRET',
     };
   } else if (censysRes?.ok && censysRes.data?.result) {
-    const r = censysRes.data.result;
+    const rawResult = censysRes.data.result as {
+      resource?: {
+        services?: Array<{
+          port?: number;
+          protocol?: string;
+          service_name?: string;
+          transport_protocol?: string;
+        }>;
+        operating_system?: { product?: string };
+        labels?: string[];
+      };
+      services?: Array<{
+        port?: number;
+        protocol?: string;
+        service_name?: string;
+        transport_protocol?: string;
+      }>;
+      operating_system?: { product?: string };
+      labels?: string[];
+    };
+    const r = rawResult.resource ?? rawResult;
     const services = Array.isArray(r.services) ? r.services : [];
     for (const s of services) {
       if (typeof s.port === 'number') extraPorts.push(s.port);
@@ -692,13 +826,15 @@ export async function queryAdditionalProviders(
     if (labels.some((l) => /tor/i.test(l))) isTor = true;
     if (labels.some((l) => /vpn/i.test(l))) isVpn = true;
     const highlights = [
-      ...services.slice(0, 4).map((s) => `${s.port}/${s.service_name ?? 'TCP'}`),
+      ...services
+        .slice(0, 4)
+        .map((s) => `${s.port}/${s.protocol ?? s.service_name ?? 'TCP'}`),
       ...labels.slice(0, 3),
     ];
     censys = {
       id: 'censys',
       name: 'Censys',
-      website: 'https://search.censys.io/',
+      website: 'https://platform.censys.io/',
       lookupUrl: `https://search.censys.io/hosts/${encodedIp}`,
       status: 'live',
       verdict: labels.some((l) => /c2|malware|compromised/i.test(l))
@@ -706,7 +842,7 @@ export async function queryAdditionalProviders(
         : services.length > 0
         ? 'benign'
         : 'unobserved',
-      score: `${services.length} services`,
+      score: `${services.length} service${services.length === 1 ? '' : 's'}`,
       summary:
         services.length > 0
           ? `${services.length} observed network service${services.length === 1 ? '' : 's'}${r.operating_system?.product ? ` · OS: ${r.operating_system.product}` : ''}`
@@ -717,12 +853,12 @@ export async function queryAdditionalProviders(
     censys = {
       id: 'censys',
       name: 'Censys',
-      website: 'https://search.censys.io/',
+      website: 'https://platform.censys.io/',
       lookupUrl: `https://search.censys.io/hosts/${encodedIp}`,
       status: 'unavailable',
       verdict: 'unobserved',
       score: null,
-      summary: 'Censys API returned an error or quota limit.',
+      summary: censysRes?.cooldownReason || 'Censys API returned an error or quota limit.',
       highlights: [],
     };
   }

@@ -36,6 +36,10 @@ import { OpenPortsPanel } from './components/OpenPortsPanel';
 import { ThreatReportsPanel } from './components/ThreatReportsPanel';
 import { NetworkWhoisPanel } from './components/NetworkWhoisPanel';
 import { InvestigationSkeleton } from './components/InvestigationSkeleton';
+import {
+  lookupIpIntelligenceClient,
+  lookupMyIpClient,
+} from './services/clientIpIntelligence';
 
 type ActiveView = 'overview' | 'geolocation' | 'ports' | 'threats' | 'network';
 
@@ -180,14 +184,38 @@ export default function App() {
       try {
         const params = new URLSearchParams({ target: cleaned });
         if (refresh) params.set('refresh', '1');
-        const res = await fetch(`/api/lookup?${params.toString()}`);
-        const payload = await res.json();
 
-        if (!res.ok) {
-          throw new Error(payload?.error || 'Lookup failed. Check the IP address and retry.');
+        let data: IpIntelligenceReport | null = null;
+
+        try {
+          const res = await fetch(`/api/lookup?${params.toString()}`, {
+            headers: { Accept: 'application/json' },
+          });
+          const contentType = res.headers.get('content-type') ?? '';
+          if (contentType.includes('application/json')) {
+            const payload = await res.json();
+            if (!res.ok) {
+              throw new Error(
+                payload?.error || 'Lookup failed. Check the IP address and retry.'
+              );
+            }
+            data = payload as IpIntelligenceReport;
+          }
+        } catch (apiErr) {
+          // Re-throw genuine validation errors from our API; fall back only if transport/HTML
+          if (
+            apiErr instanceof Error &&
+            /Invalid format|Could not resolve|Please provide|Lookup failed/i.test(apiErr.message)
+          ) {
+            throw apiErr;
+          }
         }
 
-        const data = payload as IpIntelligenceReport;
+        // Seamless fallback to direct CORS-enabled TI feeds if served as a static preview
+        if (!data) {
+          data = await lookupIpIntelligenceClient(cleaned);
+        }
+
         setReport(data);
         recordHistory(data);
       } catch (err) {
@@ -217,12 +245,24 @@ export default function App() {
     setDetectingMyIp(true);
     setError(null);
     try {
-      const res = await fetch('/api/my-ip');
-      const json = (await res.json()) as { ip?: string; error?: string };
-      if (!res.ok || !json.ip) {
-        throw new Error(json.error || 'Could not determine your public IP address.');
+      let detectedIp: string | null = null;
+      try {
+        const res = await fetch('/api/my-ip', {
+          headers: { Accept: 'application/json' },
+        });
+        const contentType = res.headers.get('content-type') ?? '';
+        if (res.ok && contentType.includes('application/json')) {
+          const json = (await res.json()) as { ip?: string };
+          if (json.ip) detectedIp = json.ip;
+        }
+      } catch {
+        // Fallback below
       }
-      await runLookup(json.ip, false);
+
+      if (!detectedIp) {
+        detectedIp = await lookupMyIpClient();
+      }
+      await runLookup(detectedIp, false);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Could not determine your public IP address.'

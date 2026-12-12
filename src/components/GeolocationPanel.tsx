@@ -8,12 +8,14 @@ interface GeolocationPanelProps {
   geolocation: GeolocationInfo;
   verdictLevel: ThreatVerdictLevel;
   isPrivateOrReserved: boolean;
+  compact?: boolean;
 }
 
 export function GeolocationPanel({
   geolocation,
   verdictLevel,
   isPrivateOrReserved,
+  compact = false,
 }: GeolocationPanelProps) {
   const [copiedCoords, setCopiedCoords] = useState(false);
 
@@ -41,7 +43,7 @@ export function GeolocationPanel({
         : '—',
     },
     {
-      label: 'Region / State',
+      label: 'Region',
       value: geolocation.region
         ? `${geolocation.region}${geolocation.regionCode ? ` · ${geolocation.regionCode}` : ''}`
         : '—',
@@ -54,12 +56,6 @@ export function GeolocationPanel({
       label: 'Postal Code',
       value: geolocation.postal ?? '—',
       mono: true,
-    },
-    {
-      label: 'Continent',
-      value: geolocation.continent
-        ? `${geolocation.continent}${geolocation.continentCode ? ` (${geolocation.continentCode})` : ''}`
-        : '—',
     },
     {
       label: 'Coordinates',
@@ -80,16 +76,77 @@ export function GeolocationPanel({
       mono: true,
     },
     {
-      label: 'EU Jurisdiction',
-      value:
-        geolocation.isEu === null ? '—' : geolocation.isEu ? 'European Union Member' : 'Non-EU',
+      label: 'Continent',
+      value: geolocation.continent
+        ? `${geolocation.continent}${geolocation.continentCode ? ` (${geolocation.continentCode})` : ''}`
+        : '—',
     },
     {
-      label: 'Dialing Code',
-      value: geolocation.callingCode ? `+${geolocation.callingCode}` : '—',
+      label: 'Currency',
+      value: geolocation.currencyCode
+        ? `${geolocation.currencyCode}${geolocation.currencyName ? ` (${geolocation.currencyName})` : ''}`
+        : '—',
       mono: true,
     },
+    {
+      label: 'EU Member',
+      value: geolocation.isEu === null ? '—' : geolocation.isEu ? 'Yes (EU)' : 'Non-EU',
+    },
   ];
+
+  // Compact unified view for Overview's 2-column wide layout
+  if (compact) {
+    return (
+      <section
+        aria-labelledby="section-geolocation"
+        className="flex flex-col flex-1 border border-slate-200/90 dark:border-zinc-800/80 rounded-xl bg-white dark:bg-[#0A0A0C] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.035)] overflow-hidden"
+      >
+        <GeoWorldMap
+          latitude={geolocation.latitude}
+          longitude={geolocation.longitude}
+          city={geolocation.city}
+          country={geolocation.country}
+          verdictLevel={verdictLevel}
+          embedded
+        />
+
+        <div className="grid grid-cols-2 divide-x divide-y divide-slate-200 dark:divide-zinc-800/80 border-t border-slate-200 dark:border-zinc-800/80 text-xs flex-1">
+          {rows.slice(0, 8).map((row) => (
+            <div
+              key={row.label}
+              className="flex items-center justify-between gap-2 px-3.5 py-2 hover:bg-slate-50/70 dark:hover:bg-zinc-900/70 transition-colors"
+            >
+              <span className="text-slate-500 dark:text-zinc-400 shrink-0">{row.label}</span>
+              <div className="flex items-center gap-1.5 min-w-0 text-right">
+                <span
+                  className={`truncate text-slate-900 dark:text-zinc-100 ${
+                    row.mono ? 'font-mono text-[11px]' : 'font-medium'
+                  }`}
+                >
+                  {row.value}
+                </span>
+                {row.action && (
+                  <button
+                    type="button"
+                    onClick={handleCopyCoords}
+                    aria-label="Copy latitude and longitude"
+                    className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 transition-colors shrink-0 cursor-pointer"
+                    title="Copy coordinates"
+                  >
+                    {copiedCoords ? (
+                      <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section aria-labelledby="section-geolocation" className="space-y-4">
@@ -97,22 +154,22 @@ export function GeolocationPanel({
         <div>
           <h2
             id="section-geolocation"
-            className="text-lg font-semibold tracking-tight text-slate-900 dark:text-slate-100"
+            className="text-base sm:text-lg font-semibold tracking-tight text-slate-900 dark:text-zinc-100"
           >
             Geolocation
           </h2>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-zinc-400">
             Estimated physical origin, regional jurisdiction, and coordinate plot
           </p>
         </div>
         {!isPrivateOrReserved && geolocation.timezoneAbbr && (
-          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+          <span className="text-xs font-mono text-slate-500 dark:text-zinc-400">
             {geolocation.timezoneAbbr} · UTC{geolocation.timezoneUtcOffset ?? '+00:00'}
           </span>
         )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
         <div className="lg:col-span-7 flex flex-col">
           <GeoWorldMap
             latitude={geolocation.latitude}
@@ -123,17 +180,17 @@ export function GeolocationPanel({
           />
         </div>
 
-        <div className="lg:col-span-5 border border-slate-200 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900 overflow-hidden">
-          <dl className="divide-y divide-slate-200 dark:divide-slate-800">
+        <div className="lg:col-span-5 border border-slate-200/90 dark:border-zinc-800/80 rounded-xl bg-white dark:bg-[#0A0A0C] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.035)] overflow-hidden">
+          <dl className="divide-y divide-slate-200 dark:divide-zinc-800/80">
             {rows.map((row) => (
               <div
                 key={row.label}
-                className="flex items-center justify-between gap-4 px-4 py-2.5 text-sm hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                className="flex items-center justify-between gap-4 px-4 py-2.5 text-sm hover:bg-slate-50/70 dark:hover:bg-zinc-900/70 transition-colors"
               >
-                <dt className="text-slate-500 dark:text-slate-400 shrink-0">{row.label}</dt>
+                <dt className="text-slate-500 dark:text-zinc-400 shrink-0">{row.label}</dt>
                 <dd className="flex items-center gap-2 text-right min-w-0">
                   <span
-                    className={`truncate text-slate-900 dark:text-slate-100 ${
+                    className={`truncate text-slate-900 dark:text-zinc-100 ${
                       row.mono ? 'font-mono text-xs' : 'font-medium'
                     }`}
                   >
@@ -144,7 +201,7 @@ export function GeolocationPanel({
                       type="button"
                       onClick={handleCopyCoords}
                       aria-label="Copy latitude and longitude"
-                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 transition-colors shrink-0 cursor-pointer"
+                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-zinc-200 transition-colors shrink-0 cursor-pointer"
                       title="Copy coordinates"
                     >
                       {copiedCoords ? (

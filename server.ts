@@ -1,8 +1,18 @@
+import 'dotenv/config';
 import express from 'express';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { classifyReservedIp, lookupIpIntelligence } from './server/ipIntelligence.ts';
+import {
+  classifyReservedIp,
+  getActiveCacheEntryCount,
+  lookupIpIntelligence,
+} from './server/ipIntelligence.ts';
+import {
+  getApiUsageSnapshot,
+  probeLiveProviderQuotas,
+  resetUsageCounters,
+} from './server/apiUsage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,6 +77,30 @@ async function startServer() {
       const message =
         err instanceof Error ? err.message : 'Unable to complete IP intelligence lookup.';
       return res.status(400).json({ error: message });
+    }
+  });
+
+  // API Usage & live upstream quota endpoint
+  app.get('/api/usage', async (req, res) => {
+    const shouldProbe = req.query.probe === '1' || req.query.probe === 'true';
+    try {
+      if (shouldProbe) {
+        await probeLiveProviderQuotas();
+      }
+      const snapshot = await getApiUsageSnapshot(getActiveCacheEntryCount());
+      return res.json(snapshot);
+    } catch {
+      return res.status(500).json({ error: 'Unable to retrieve API usage telemetry.' });
+    }
+  });
+
+  app.post('/api/usage/reset', async (_req, res) => {
+    try {
+      await resetUsageCounters();
+      const snapshot = await getApiUsageSnapshot(getActiveCacheEntryCount());
+      return res.json(snapshot);
+    } catch {
+      return res.status(500).json({ error: 'Unable to reset API usage counters.' });
     }
   });
 

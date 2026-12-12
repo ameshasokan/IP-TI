@@ -71,20 +71,45 @@ export function buildMarkdownBrief(report: IpIntelligenceReport): string {
   const lines = [
     `# IP Threat Intelligence Report: ${report.ip}`,
     `- **Verdict**: ${report.verdict.label} — ${report.verdict.summary}`,
+    `- **Risk Score**: ${report.reputation.riskScore !== null ? `${report.reputation.riskScore}/100 (${report.reputation.riskSource})` : 'N/A'}`,
+    `- **Privacy Flags**: VPN=${report.privacy.isVpn ? 'Yes' : 'No'}${report.privacy.vpnOperator?.name ? ` (${report.privacy.vpnOperator.name})` : ''} · Proxy=${report.privacy.isProxy ? 'Yes' : 'No'} · Tor=${report.privacy.isTor ? 'Yes' : 'No'} · Hosting=${report.privacy.isHosting ? 'Yes' : 'No'} · Mobile=${report.privacy.isMobile ? 'Yes' : 'No'}`,
     `- **Queried At**: ${formatDateTimeUtc(report.queriedAt)}`,
     `- **Network**: ${report.network.asn ?? 'N/A'} · ${report.network.org ?? report.network.isp ?? 'Unknown Org'} (${report.network.announcedPrefix ?? 'No BGP prefix'})`,
     `- **Geolocation**: ${locationParts.length > 0 ? locationParts.join(', ') : 'Unavailable'} (${formatCoordinates(report.geolocation.latitude, report.geolocation.longitude)})`,
     `- **Open Ports (${report.openPorts.length})**: ${report.openPorts.length > 0 ? report.openPorts.map((p) => `${p.port}/${p.service}`).join(', ') : 'None indexed'}`,
     `- **Known CVEs**: ${report.vulnerabilities.length}`,
     `- **DNSBL Listings**: ${report.threatReports.dnsbl.listedCount} / ${report.threatReports.dnsbl.checked} checked`,
-    `- **GreyNoise**: ${report.threatReports.greynoise.available ? `${report.threatReports.greynoise.classification} (noise=${report.threatReports.greynoise.noise}, riot=${report.threatReports.greynoise.riot})` : 'Unavailable'}`,
-    `- **AlienVault OTX Pulses**: ${report.threatReports.otx.pulseCount}`,
+    ...(report.threatReports.pulsedive.available
+      ? [
+          `- **Pulsedive**: Risk ${report.threatReports.pulsedive.risk} (${report.threatReports.pulsedive.threats.length} threats, ${report.threatReports.pulsedive.feeds.length} feeds)`,
+        ]
+      : []),
+    ...(report.threatReports.greynoise.available
+      ? [
+          `- **GreyNoise**: ${report.threatReports.greynoise.classification} (noise=${report.threatReports.greynoise.noise}, riot=${report.threatReports.greynoise.riot})`,
+        ]
+      : []),
+    ...(report.threatReports.otx.available
+      ? [
+          `- **AlienVault OTX Pulses**: ${report.threatReports.otx.pulseCount}${report.threatReports.otx.malwareCount > 0 ? ` (${report.threatReports.otx.malwareCount} malware samples)` : ''}`,
+        ]
+      : []),
   ];
 
   if (report.verdict.reasons.length > 0) {
     lines.push('', '## Key Findings');
     for (const reason of report.verdict.reasons) {
       lines.push(`- ${reason}`);
+    }
+  }
+
+  const liveProviders = report.threatReports.providers.filter((p) => p.status === 'live');
+  if (liveProviders.length > 0) {
+    lines.push('', '## Active Threat Intelligence Engines');
+    for (const provider of liveProviders) {
+      lines.push(
+        `- **${provider.name}** (${provider.verdict}): ${provider.summary} — ${provider.lookupUrl}`
+      );
     }
   }
 
@@ -117,7 +142,14 @@ export function buildReportCsv(report: IpIntelligenceReport): string {
     ['Section', 'Field', 'Value', 'Detail'],
     ['Summary', 'IP Address', report.ip, `IPv${report.ipVersion}`],
     ['Summary', 'Verdict', report.verdict.label, report.verdict.summary],
-    ['Summary', 'Queried At', report.queriedAt, ''],
+    ['Summary', 'Risk Score', report.reputation.riskScore ?? 'N/A', report.reputation.riskSource ?? ''],
+    ['Privacy', 'VPN', report.privacy.isVpn ? 'Yes' : 'No', report.privacy.vpnOperator?.name ?? ''],
+    ['Privacy', 'Proxy', report.privacy.isProxy ? 'Yes' : 'No', report.privacy.usageType ?? ''],
+    ['Privacy', 'Tor', report.privacy.isTor ? 'Yes' : 'No', ''],
+    ['Privacy', 'Relay', report.privacy.isRelay ? 'Yes' : 'No', ''],
+    ['Privacy', 'Hosting', report.privacy.isHosting ? 'Yes' : 'No', ''],
+    ['Privacy', 'Mobile', report.privacy.isMobile ? 'Yes' : 'No', ''],
+    ['Privacy', 'Anycast', report.privacy.isAnycast ? 'Yes' : 'No', ''],
     ['Geolocation', 'Country', report.geolocation.country, report.geolocation.countryCode],
     ['Geolocation', 'Region', report.geolocation.region, report.geolocation.regionCode],
     ['Geolocation', 'City', report.geolocation.city, report.geolocation.postal],
@@ -136,7 +168,29 @@ export function buildReportCsv(report: IpIntelligenceReport): string {
     rows.push(['Vulnerability', cve.cveId, cve.year, cve.nvdUrl]);
   }
 
-  for (const bl of report.threatReports.dnsbl.checks) {
+  for (const provider of report.threatReports.providers.filter((p) => p.status === 'live')) {
+    rows.push([
+      'TI Engine',
+      provider.name,
+      provider.verdict,
+      `${provider.summary} | ${provider.lookupUrl}`,
+    ]);
+  }
+
+  if (report.threatReports.pulsedive.available) {
+    rows.push([
+      'Pulsedive',
+      'Risk',
+      report.threatReports.pulsedive.risk,
+      `Threats: ${report.threatReports.pulsedive.threats.map((t) => t.name).join('; ') || 'None'}`,
+    ]);
+  }
+
+  for (const feed of report.threatReports.communityFeeds) {
+    rows.push(['Threat Feed', feed.feed, feed.listed ? 'Listed' : 'Clean', feed.detail]);
+  }
+
+  for (const bl of report.threatReports.dnsbl.checks.filter((c) => c.status !== 'unavailable')) {
     rows.push(['DNSBL', bl.provider, bl.status, bl.responseCodes.join(' ') || bl.zone]);
   }
 

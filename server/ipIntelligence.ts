@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type {
+  CommunityFeedHit,
   DnsblCheck,
   GeolocationInfo,
   GreyNoiseReport,
@@ -11,12 +12,19 @@ import type {
   OtxValidation,
   ParsedCpe,
   PortExposure,
+  PrivacyDetection,
+  ProviderEngineResult,
+  ReputationSummary,
   SourceStatus,
   ThreatVerdict,
+  VpnOperatorInfo,
   VulnerabilityEntry,
 } from '../src/types/threatIntel.ts';
+import { queryAdditionalProviders } from './providers.ts';
+import { checkLocalThreatFeeds } from './threatFeeds.ts';
+import { recordLookupEvent, recordProviderCall } from './apiUsage.ts';
 
-const USER_AGENT = 'MeridianTI-Workbench/1.0 (+https://meridian-ti.local)';
+const USER_AGENT = 'MY-TI-Workbench/1.0';
 const FETCH_TIMEOUT_MS = 6500;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
@@ -28,7 +36,19 @@ interface CacheEntry {
 
 const reportCache = new Map<string, CacheEntry>();
 
-// Standard IANA & security-relevant port metadata
+export function getActiveCacheEntryCount(): number {
+  const now = Date.now();
+  let count = 0;
+  for (const [key, entry] of reportCache.entries()) {
+    if (entry.expiresAt > now) {
+      count += 1;
+    } else {
+      reportCache.delete(key);
+    }
+  }
+  return count;
+}
+
 const PORT_CATALOG: Record<
   number,
   { protocol: string; service: string; category: string; exposure: PortExposure; note: string }
@@ -102,8 +122,7 @@ const PORT_CATALOG: Record<
   51820: { protocol: 'UDP', service: 'WireGuard', category: 'VPN', exposure: 'standard', note: 'WireGuard VPN tunnel endpoint' },
 };
 
-const DNSBL_ZONES: Array<{ zone: string; provider: string; category: string }> = [
-  { zone: 'zen.spamhaus.org', provider: 'Spamhaus ZEN', category: 'Spam / Botnet / Exploits' },
+const BASE_DNSBL_ZONES: Array<{ zone: string; provider: string; category: string }> = [
   { zone: 'bl.spamcop.net', provider: 'SpamCop', category: 'Spam & Abuse Reports' },
   { zone: 'b.barracudacentral.org', provider: 'Barracuda Central', category: 'Reputation Blocklist' },
   { zone: 'dnsbl.dronebl.org', provider: 'DroneBL', category: 'Botnet & Compromised Hosts' },
@@ -178,9 +197,7 @@ export function classifyReservedIp(ip: string): {
     }
     if (lower.startsWith('::ffff:') || lower.startsWith('0:0:0:0:0:ffff:')) {
       const mapped = lower.replace(/^(?:0:0:0:0:0|::)ffff:/, '');
-      if (net.isIPv4(mapped)) {
-        return classifyReservedIp(mapped);
-      }
+      if (net.isIPv4(mapped)) return classifyReservedIp(mapped);
       const hexParts = mapped.split(':');
       if (hexParts.length === 2 && /^[0-9a-f]{1,4}$/.test(hexParts[0]) && /^[0-9a-f]{1,4}$/.test(hexParts[1])) {
         const hi = Number.parseInt(hexParts[0], 16);
@@ -206,7 +223,6 @@ export async function resolveTargetInput(rawInput: string): Promise<{
     throw new Error('Enter a valid IPv4 address, IPv6 address, or domain hostname.');
   }
 
-  // Handle bracketed IPv6 like [2606:4700:4700::1111]
   const unwrapped =
     cleaned.startsWith('[') && cleaned.endsWith(']') ? cleaned.slice(1, -1) : cleaned;
 
@@ -215,10 +231,9 @@ export async function resolveTargetInput(rawInput: string): Promise<{
     return { ip: unwrapped, ipVersion: ipVer, resolvedFromHostname: null };
   }
 
-  // Allow safe hostname resolution for analyst convenience (e.g. scanme.nmap.org)
   if (!HOSTNAME_REGEX.test(unwrapped)) {
     throw new Error(
-      'Invalid format. Provide a valid IPv4 (e.g. 45.33.32.156), IPv6, or public domain name.'
+      'Invalid format. Provide a valid IPv4 (e.g. 193.32.126.66), IPv6, or public domain name.'
     );
   }
 
@@ -231,12 +246,16 @@ export async function resolveTargetInput(rawInput: string): Promise<{
   }
 }
 
-async function fetchJsonSafe<T>(url: string, extraHeaders?: Record<string, string>): Promise<{
+async function fetchJsonSafe<T>(
+  providerId: string,
+  url: string,
+  extraHeaders?: Record<string, string>
+): Promise<{
   ok: boolean;
   status: number;
   data: T | null;
-  error?: string;
 }> {
+  const startedAt = Date.now();
   try {
     const res = await fetch(url, {
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -246,6 +265,7 @@ async function fetchJsonSafe<T>(url: string, extraHeaders?: Record<string, strin
         ...extraHeaders,
       },
     });
+    const latencyMs = Date.now() - startedAt;
     const text = await res.text();
     let parsed: T | null = null;
     try {
@@ -253,19 +273,38 @@ async function fetchJsonSafe<T>(url: string, extraHeaders?: Record<string, strin
     } catch {
       parsed = null;
     }
+
+    // 404 is a normal "not observed" response for Shodan InternetDB & GreyNoise Community
+    const effectiveOk =
+      res.ok ||
+      ((providerId === 'shodan_idb' || providerId === 'greynoise') && res.status === 404);
+
+    recordProviderCall({
+      providerId,
+      ok: effectiveOk,
+      status: res.status,
+      latencyMs,
+      headers: res.headers,
+    });
+
     return { ok: res.ok, status: res.status, data: parsed };
-  } catch (err) {
-    return {
+  } catch {
+    recordProviderCall({
+      providerId,
       ok: false,
       status: 0,
-      data: null,
-      error: err instanceof Error ? err.message : 'Request failed',
-    };
+      latencyMs: Date.now() - startedAt,
+      errorMessage: 'Request timed out or failed',
+    });
+    return { ok: false, status: 0, data: null };
   }
 }
 
+function formatIdentifier(val: string): string {
+  return val.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 function parseCpeString(raw: string): ParsedCpe {
-  // Handle CPE 2.2 (cpe:/a:vendor:product:version) and CPE 2.3 (cpe:2.3:a:vendor:product:version:...)
   const partMap: Record<string, string> = {
     a: 'Application',
     o: 'Operating System',
@@ -294,24 +333,16 @@ function parseCpeString(raw: string): ParsedCpe {
   };
 }
 
-function formatIdentifier(val: string): string {
-  return val
-    .replace(/[_-]+/g, ' ')
-    .replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
 function mapPort(port: number): OpenPortEntry {
   const known = PORT_CATALOG[port];
-  if (known) {
-    return { port, ...known };
-  }
+  if (known) return { port, ...known };
   return {
     port,
     protocol: 'TCP',
     service: `Port ${port}`,
     category: 'Unassigned / Custom',
     exposure: port >= 1024 ? 'standard' : 'elevated',
-    note: 'Custom or non-standard listening service observed by Shodan',
+    note: 'Custom or non-standard listening service observed by internet scanners',
   };
 }
 
@@ -328,49 +359,34 @@ function mapVulnerabilities(vulns: string[]): VulnerabilityEntry[] {
       };
     })
     .sort((a, b) => {
-      if ((b.year ?? 0) !== (a.year ?? 0)) {
-        return (b.year ?? 0) - (a.year ?? 0);
-      }
+      if ((b.year ?? 0) !== (a.year ?? 0)) return (b.year ?? 0) - (a.year ?? 0);
       return b.cveId.localeCompare(a.cveId);
     });
 }
 
 async function queryDnsbl(ip: string, ipVersion: 4 | 6): Promise<DnsblCheck[]> {
   if (ipVersion !== 4) {
-    return DNSBL_ZONES.map((z) => ({
-      ...z,
-      status: 'unavailable' as const,
-      responseCodes: [],
-    }));
+    return BASE_DNSBL_ZONES.map((z) => ({ ...z, status: 'unavailable', responseCodes: [] }));
   }
 
   const reversed = ip.split('.').reverse().join('.');
   return Promise.all(
-    DNSBL_ZONES.map(async (item): Promise<DnsblCheck> => {
+    BASE_DNSBL_ZONES.map(async (item): Promise<DnsblCheck> => {
+      const queryHost = `${reversed}.${item.zone}`;
       try {
         const records = await Promise.race([
-          dns.resolve4(`${reversed}.${item.zone}`),
+          dns.resolve4(queryHost),
           new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error('ETIMEOUT')), 3500)
           ),
         ]);
-        // Filter out Spamhaus / DNSBL query-error return codes (127.255.255.x)
         const validListings = records.filter(
           (code) => code.startsWith('127.') && !code.startsWith('127.255.255.')
         );
         if (validListings.length === 0) {
-          // If only 127.255.255.x returned, the public resolver was rate-limited
-          return {
-            ...item,
-            status: 'unavailable',
-            responseCodes: [],
-          };
+          return { ...item, status: 'unavailable', responseCodes: [] };
         }
-        return {
-          ...item,
-          status: 'listed',
-          responseCodes: validListings,
-        };
+        return { ...item, status: 'listed', responseCodes: validListings };
       } catch (err: unknown) {
         const code = (err as { code?: string })?.code;
         if (code === 'ENOTFOUND' || code === 'ENODATA') {
@@ -382,23 +398,15 @@ async function queryDnsbl(ip: string, ipVersion: 4 | 6): Promise<DnsblCheck[]> {
   );
 }
 
-function extractRdapDetails(rdap: Record<string, unknown> | null): {
-  rir: string | null;
-  handle: string | null;
-  name: string | null;
-  range: string | null;
-  cidrs: string[];
-  status: string[];
-  abuseEmail: string | null;
-} {
+function extractRdapDetails(rdap: Record<string, unknown> | null) {
   if (!rdap) {
     return {
       rir: null,
       handle: null,
       name: null,
       range: null,
-      cidrs: [],
-      status: [],
+      cidrs: [] as string[],
+      status: [] as string[],
       abuseEmail: null,
     };
   }
@@ -432,15 +440,13 @@ function extractRdapDetails(rdap: Record<string, unknown> | null): {
   else if (port43.includes('lacnic')) rir = 'LACNIC';
   else if (port43.includes('afrinic')) rir = 'AFRINIC';
 
-  // Walk nested RDAP entities for abuse contact email
   let abuseEmail: string | null = null;
   const walkEntities = (entities: unknown) => {
     if (!Array.isArray(entities) || abuseEmail) return;
     for (const ent of entities as Array<Record<string, unknown>>) {
       const roles = Array.isArray(ent.roles) ? ent.roles : [];
-      const isAbuse = roles.includes('abuse');
       const vcard = ent.vcardArray;
-      if (isAbuse && Array.isArray(vcard) && Array.isArray(vcard[1])) {
+      if (roles.includes('abuse') && Array.isArray(vcard) && Array.isArray(vcard[1])) {
         for (const field of vcard[1] as Array<unknown>) {
           if (Array.isArray(field) && field[0] === 'email' && typeof field[3] === 'string') {
             abuseEmail = field[3];
@@ -448,9 +454,7 @@ function extractRdapDetails(rdap: Record<string, unknown> | null): {
           }
         }
       }
-      if (ent.entities) {
-        walkEntities(ent.entities);
-      }
+      if (ent.entities) walkEntities(ent.entities);
     }
   };
   walkEntities(rdap.entities);
@@ -458,26 +462,99 @@ function extractRdapDetails(rdap: Record<string, unknown> | null): {
   return { rir, handle, name, range, cidrs, status, abuseEmail };
 }
 
+function parseIpinfoOrg(orgStr: string | undefined): { asn: string | null; orgName: string | null } {
+  if (!orgStr) return { asn: null, orgName: null };
+  const match = /^(AS\d+)\s+(.*)$/i.exec(orgStr.trim());
+  if (match) return { asn: match[1].toUpperCase(), orgName: match[2].trim() || null };
+  return { asn: null, orgName: orgStr.trim() || null };
+}
+
+function parseLocCoords(loc: string | undefined): { lat: number | null; lon: number | null } {
+  if (!loc) return { lat: null, lon: null };
+  const [latStr, lonStr] = loc.split(',');
+  const lat = Number.parseFloat(latStr);
+  const lon = Number.parseFloat(lonStr);
+  if (Number.isFinite(lat) && Number.isFinite(lon)) return { lat, lon };
+  return { lat: null, lon: null };
+}
+
+function pulsediveRiskToNumeric(risk: string | null): number | null {
+  switch ((risk ?? '').toLowerCase()) {
+    case 'critical':
+      return 95;
+    case 'high':
+      return 80;
+    case 'medium':
+      return 55;
+    case 'low':
+      return 25;
+    case 'none':
+      return 0;
+    default:
+      return null;
+  }
+}
+
 function buildVerdict(params: {
+  privacy: PrivacyDetection;
+  reputation: ReputationSummary;
   greynoise: GreyNoiseReport;
+  pulsediveRisk: string | null;
   dnsblListed: DnsblCheck[];
+  communityHits: CommunityFeedHit[];
   otxPulseCount: number;
+  otxMalwareCount: number;
   otxValidatedBenign: boolean;
   shodanTags: string[];
   vulnCount: number;
   highExposurePorts: OpenPortEntry[];
+  vtMalicious: number | null;
+  abuseScore: number | null;
 }): ThreatVerdict {
   const reasons: string[] = [];
   const lowerTags = params.shodanTags.map((t) => t.toLowerCase());
   const riskyTags = lowerTags.filter((t) =>
-    ['compromised', 'malware', 'c2', 'botnet', 'tor', 'ransomware', 'doublepulsar', 'honeypot'].includes(t)
+    ['compromised', 'malware', 'c2', 'botnet', 'ransomware', 'doublepulsar', 'honeypot'].includes(t)
   );
 
   const isMaliciousGreyNoise = params.greynoise.classification === 'malicious';
   const isRiotBenign = params.greynoise.riot || params.greynoise.classification === 'benign';
+  const pdRiskLower = (params.pulsediveRisk ?? '').toLowerCase();
 
+  for (const hit of params.communityHits.filter((c) => c.listed)) {
+    reasons.push(`Flagged in ${hit.feed}: ${hit.detail}`);
+  }
+  if (params.vtMalicious !== null && params.vtMalicious > 0) {
+    reasons.push(`Flagged malicious by ${params.vtMalicious} VirusTotal security vendor${params.vtMalicious === 1 ? '' : 's'}`);
+  }
+  if (params.abuseScore !== null && params.abuseScore >= 25) {
+    reasons.push(`AbuseIPDB abuse confidence score ${params.abuseScore}%`);
+  }
+  if (pdRiskLower === 'critical' || pdRiskLower === 'high' || pdRiskLower === 'medium') {
+    reasons.push(`Pulsedive threat intelligence risk rated ${pdRiskLower.toUpperCase()}`);
+  }
+  if (params.privacy.isTor) {
+    reasons.push('Identified as an active Tor anonymizer / exit node');
+  }
+  if (params.privacy.isVpn) {
+    reasons.push(
+      params.privacy.vpnOperator?.name
+        ? `Commercial VPN endpoint detected (${params.privacy.vpnOperator.name})`
+        : 'VPN anonymization service detected'
+    );
+  }
+  if (params.privacy.isProxy && !params.privacy.isVpn && !params.privacy.isTor) {
+    reasons.push(
+      params.privacy.usageType
+        ? `Proxy / anonymizer detected (${params.privacy.usageType})`
+        : 'Active proxy service detected'
+    );
+  }
   if (isMaliciousGreyNoise) {
     reasons.push('Classified as malicious internet scanner by GreyNoise');
+  }
+  if (params.reputation.isCompromised) {
+    reasons.push('Flagged as compromised host in threat intelligence');
   }
   if (params.dnsblListed.length > 0) {
     const names = params.dnsblListed.map((d) => d.provider).join(', ');
@@ -487,7 +564,10 @@ function buildVerdict(params: {
     reasons.push(`Flagged with Shodan risk tags: ${riskyTags.join(', ')}`);
   }
   if (params.otxPulseCount > 0) {
-    reasons.push(`Referenced in ${params.otxPulseCount} AlienVault OTX threat intelligence pulse${params.otxPulseCount > 1 ? 's' : ''}`);
+    reasons.push(`Referenced in ${params.otxPulseCount} AlienVault OTX threat pulse${params.otxPulseCount > 1 ? 's' : ''}`);
+  }
+  if (params.otxMalwareCount > 0) {
+    reasons.push(`Linked to ${params.otxMalwareCount} malware sample${params.otxMalwareCount === 1 ? '' : 's'} in AlienVault OTX`);
   }
   if (params.vulnCount > 0) {
     reasons.push(`${params.vulnCount} associated CVE${params.vulnCount > 1 ? 's' : ''} mapped to observed service banners`);
@@ -510,54 +590,77 @@ function buildVerdict(params: {
     reasons.push('Present on AlienVault OTX trusted/allowlisted infrastructure lists');
   }
 
-  // Decision logic grounded purely in real observed intelligence
+  const activeFeedHits = params.communityHits.filter((c) => c.listed).length;
+
   if (
+    activeFeedHits > 0 ||
     isMaliciousGreyNoise ||
+    params.reputation.isCompromised ||
+    pdRiskLower === 'critical' ||
+    pdRiskLower === 'high' ||
+    (params.vtMalicious !== null && params.vtMalicious >= 3) ||
+    (params.abuseScore !== null && params.abuseScore >= 60) ||
     params.dnsblListed.length >= 2 ||
-    riskyTags.some((t) => ['compromised', 'malware', 'c2', 'botnet', 'ransomware'].includes(t)) ||
-    (params.dnsblListed.length >= 1 && params.otxPulseCount >= 3 && !isRiotBenign && !params.otxValidatedBenign)
+    riskyTags.length > 0 ||
+    (params.reputation.riskScore !== null && params.reputation.riskScore >= 85)
   ) {
     return {
       level: 'high_risk',
       label: 'High Risk',
-      summary: 'Active threat indicators, malicious scanner telemetry, or multiple blocklist hits detected.',
+      summary: 'High-confidence threat indicators, blocklists, or malicious telemetry detected across intelligence engines.',
+      reasons,
+    };
+  }
+
+  if (params.privacy.isVpn || params.privacy.isTor || params.privacy.isProxy) {
+    return {
+      level: 'anonymizer',
+      label: params.privacy.isVpn
+        ? 'VPN / Anonymizer'
+        : params.privacy.isTor
+        ? 'Tor Exit Node'
+        : 'Proxy / Anonymizer',
+      summary: params.privacy.vpnOperator?.name
+        ? `Traffic originates from ${params.privacy.vpnOperator.name} anonymizing infrastructure.`
+        : 'IP belongs to a detected VPN, Tor, or proxy anonymization network.',
       reasons,
     };
   }
 
   if (
     params.dnsblListed.length === 1 ||
-    riskyTags.length > 0 ||
+    pdRiskLower === 'medium' ||
     (params.otxPulseCount > 0 && !isRiotBenign && !params.otxValidatedBenign) ||
     params.vulnCount >= 5 ||
     params.highExposurePorts.length > 0 ||
-    params.greynoise.noise
+    params.greynoise.noise ||
+    (params.reputation.riskScore !== null && params.reputation.riskScore >= 40)
   ) {
     return {
       level: 'elevated',
       label: 'Elevated Exposure',
-      summary: 'Exposure signals, threat pulse mentions, or internet scanning behavior observed across intelligence feeds.',
-      reasons: reasons.length > 0 ? reasons : ['Observed in internet-wide scan telemetry'],
+      summary: 'Exposed services, CVEs, or moderate threat intelligence mentions observed.',
+      reasons: reasons.length > 0 ? reasons : ['Elevated service or reputation exposure detected'],
     };
   }
 
-  if (isRiotBenign || params.otxValidatedBenign) {
+  if (isRiotBenign || params.otxValidatedBenign || params.privacy.isAnycast) {
     return {
       level: 'benign_service',
-      label: 'Known Benign Service',
-      summary: 'Associated with verified public infrastructure with no malicious reputation hits.',
-      reasons: reasons.length > 0 ? reasons : ['Recognized public infrastructure'],
+      label: 'Verified Infrastructure',
+      summary: 'Associated with recognized public infrastructure with clean reputation telemetry.',
+      reasons: reasons.length > 0 ? reasons : ['Clean reputation across queried threat intelligence engines'],
     };
   }
 
   return {
     level: 'clean',
-    label: 'No Threat Indicators',
-    summary: 'No blocklist hits, malicious scanner classifications, or high-risk threat pulses found.',
+    label: 'Clean Reputation',
+    summary: 'No VPN/proxy flags, DNSBL hits, Pulsedive threats, or malicious activity detected.',
     reasons:
       reasons.length > 0
         ? reasons
-        : ['Clean across queried DNSBL zones, GreyNoise Community, and AlienVault OTX'],
+        : ['Clean across Pulsedive, GreyNoise, AlienVault OTX, DNSBLs, and proxycheck.io'],
   };
 }
 
@@ -565,9 +668,10 @@ export async function lookupIpIntelligence(
   rawInput: string,
   bypassCache = false
 ): Promise<IpIntelligenceReport> {
+  const lookupStartedAt = Date.now();
   const { ip, ipVersion, resolvedFromHostname } = await resolveTargetInput(rawInput);
 
-  // Check private/reserved ranges BEFORE any outbound network request (SSRF defense)
+  // Check private/reserved ranges BEFORE any outbound network request
   const reserved = classifyReservedIp(ip);
   if (reserved.isReserved) {
     return {
@@ -586,6 +690,28 @@ export async function lookupIpIntelligence(
         summary: 'Non-routable internal or reserved IP range. External threat lookups are skipped.',
         reasons: [reserved.reason ?? 'Reserved address space'],
       },
+      privacy: {
+        isAnonymous: false,
+        isVpn: false,
+        isProxy: false,
+        isTor: false,
+        isRelay: false,
+        isHosting: false,
+        isMobile: false,
+        isAnycast: false,
+        usageType: 'Reserved / Internal',
+        serviceName: null,
+        vpnOperator: null,
+      },
+      reputation: {
+        riskScore: null,
+        riskSource: null,
+        riskLevel: 'unknown',
+        isAbuser: false,
+        isScanner: false,
+        isCompromised: false,
+        subnetDevices: null,
+      },
       geolocation: {
         continent: null,
         continentCode: null,
@@ -599,12 +725,15 @@ export async function lookupIpIntelligence(
         longitude: null,
         isEu: null,
         callingCode: null,
+        currencyCode: null,
+        currencyName: null,
         timezoneId: null,
         timezoneAbbr: null,
         timezoneUtcOffset: null,
       },
       network: {
         asn: null,
+        asName: null,
         org: 'Local / Reserved Scope',
         isp: null,
         domain: null,
@@ -624,6 +753,18 @@ export async function lookupIpIntelligence(
       cpes: [],
       vulnerabilities: [],
       threatReports: {
+        providers: [],
+        pulsedive: {
+          available: false,
+          risk: null,
+          riskRecommended: null,
+          lastSeen: null,
+          threats: [],
+          feeds: [],
+          riskFactors: [],
+          url: 'https://pulsedive.com/',
+        },
+        communityFeeds: [],
         greynoise: {
           available: false,
           noise: false,
@@ -638,6 +779,7 @@ export async function lookupIpIntelligence(
         otx: {
           available: false,
           pulseCount: 0,
+          malwareCount: 0,
           reputation: null,
           validations: [],
           pulses: [],
@@ -650,10 +792,15 @@ export async function lookupIpIntelligence(
     };
   }
 
-  // Return cached report if fresh
   if (!bypassCache) {
     const cached = reportCache.get(ip);
     if (cached && cached.expiresAt > Date.now()) {
+      recordLookupEvent({
+        ip,
+        cached: true,
+        upstreamCalls: 0,
+        durationMs: Date.now() - lookupStartedAt,
+      });
       return {
         ...cached.report,
         queriedInput: rawInput.trim(),
@@ -666,19 +813,71 @@ export async function lookupIpIntelligence(
   const encodedIp = encodeURIComponent(ip);
   const otxSection = ipVersion === 6 ? 'IPv6' : 'IPv4';
 
-  // Execute all allowlisted intelligence queries concurrently
+  const shodanKey = process.env.SHODAN_API_KEY?.trim() || '';
+  const greynoiseKey = process.env.GREYNOISE_API_KEY?.trim() || '';
+  const otxKey = process.env.OTX_API_KEY?.trim() || '';
+
+  // Execute all allowlisted authoritative feeds & 11 TI engines concurrently
   const [
+    ipinfoRes,
+    proxycheckRes,
+    ipApiComRes,
     ipwhoisRes,
-    shodanRes,
+    shodanIdbRes,
+    shodanFullRes,
     greynoiseRes,
     otxRes,
+    otxMalwareRes,
     ripeNetRes,
     ripeAbuseRes,
     rdapRes,
     ptrRecords,
     dnsblChecks,
+    localFeeds,
+    extraProviders,
   ] = await Promise.all([
-    fetchJsonSafe<Record<string, unknown>>(`https://ipwho.is/${encodedIp}`),
+    fetchJsonSafe<{
+      ip?: string;
+      hostname?: string;
+      city?: string;
+      region?: string;
+      country?: string;
+      loc?: string;
+      org?: string;
+      postal?: string;
+      timezone?: string;
+      anycast?: boolean;
+    }>('ipinfo', `https://ipinfo.io/${encodedIp}/json`),
+    fetchJsonSafe<Record<string, unknown>>(
+      'proxycheck',
+      `https://proxycheck.io/v2/${encodedIp}?vpn=1&asn=1&risk=1`
+    ),
+    fetchJsonSafe<{
+      status?: string;
+      continent?: string;
+      continentCode?: string;
+      country?: string;
+      countryCode?: string;
+      regionName?: string;
+      city?: string;
+      zip?: string;
+      lat?: number;
+      lon?: number;
+      timezone?: string;
+      currency?: string;
+      isp?: string;
+      org?: string;
+      as?: string;
+      asname?: string;
+      reverse?: string;
+      mobile?: boolean;
+      proxy?: boolean;
+      hosting?: boolean;
+    }>(
+      'ipapi',
+      `http://ip-api.com/json/${encodedIp}?fields=status,continent,continentCode,country,countryCode,regionName,city,zip,lat,lon,timezone,currency,isp,org,as,asname,reverse,mobile,proxy,hosting`
+    ),
+    fetchJsonSafe<Record<string, unknown>>('ipwhois', `https://ipwho.is/${encodedIp}`),
     ipVersion === 4
       ? fetchJsonSafe<{
           ports?: number[];
@@ -686,9 +885,17 @@ export async function lookupIpIntelligence(
           hostnames?: string[];
           tags?: string[];
           vulns?: string[];
-          detail?: string;
-        }>(`https://internetdb.shodan.io/${encodedIp}`)
+        }>('shodan_idb', `https://internetdb.shodan.io/${encodedIp}`)
       : Promise.resolve({ ok: false, status: 404, data: null }),
+    shodanKey && ipVersion === 4
+      ? fetchJsonSafe<{
+          ports?: number[];
+          vulns?: string[];
+          tags?: string[];
+          hostnames?: string[];
+          os?: string;
+        }>('shodan_api', `https://api.shodan.io/shodan/host/${encodedIp}?key=${encodeURIComponent(shodanKey)}`)
+      : Promise.resolve({ ok: false, status: 0, data: null }),
     ipVersion === 4
       ? fetchJsonSafe<{
           ip?: string;
@@ -699,7 +906,11 @@ export async function lookupIpIntelligence(
           link?: string;
           last_seen?: string;
           message?: string;
-        }>(`https://api.greynoise.io/v3/community/${encodedIp}`)
+        }>(
+          'greynoise',
+          `https://api.greynoise.io/v3/community/${encodedIp}`,
+          greynoiseKey ? { key: greynoiseKey } : undefined
+        )
       : Promise.resolve({ ok: false, status: 404, data: null }),
     fetchJsonSafe<{
       reputation?: number;
@@ -723,76 +934,274 @@ export async function lookupIpIntelligence(
           indicator_count?: number;
         }>;
       };
-    }>(`https://otx.alienvault.com/api/v1/indicators/${otxSection}/${encodedIp}/general`),
-    fetchJsonSafe<{
-      data?: { asns?: string[]; prefix?: string };
-    }>(`https://stat.ripe.net/data/network-info/data.json?resource=${encodedIp}`),
-    fetchJsonSafe<{
-      data?: { abuse_contacts?: string[] };
-    }>(`https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${encodedIp}`),
-    fetchJsonSafe<Record<string, unknown>>(`https://rdap.arin.net/registry/ip/${encodedIp}`),
+    }>(
+      'otx',
+      `https://otx.alienvault.com/api/v1/indicators/${otxSection}/${encodedIp}/general`,
+      otxKey ? { 'X-OTX-API-KEY': otxKey } : undefined
+    ),
+    fetchJsonSafe<{ count?: number }>(
+      'otx',
+      `https://otx.alienvault.com/api/v1/indicators/${otxSection}/${encodedIp}/malware`,
+      otxKey ? { 'X-OTX-API-KEY': otxKey } : undefined
+    ),
+    fetchJsonSafe<{ data?: { asns?: string[]; prefix?: string } }>(
+      'ripestat',
+      `https://stat.ripe.net/data/network-info/data.json?resource=${encodedIp}`
+    ),
+    fetchJsonSafe<{ data?: { abuse_contacts?: string[] } }>(
+      'ripestat',
+      `https://stat.ripe.net/data/abuse-contact-finder/data.json?resource=${encodedIp}`
+    ),
+    fetchJsonSafe<Record<string, unknown>>('rdap', `https://rdap.arin.net/registry/ip/${encodedIp}`),
     dns.reverse(ip).catch(() => [] as string[]),
     queryDnsbl(ip, ipVersion),
+    checkLocalThreatFeeds(ip, ipVersion),
+    queryAdditionalProviders(ip),
   ]);
 
-  // 1. Parse Geolocation (ipwho.is)
-  const geoRaw = ipwhoisRes.ok && ipwhoisRes.data?.success !== false ? ipwhoisRes.data : null;
-  const connRaw = (geoRaw?.connection as Record<string, unknown> | undefined) ?? {};
-  const tzRaw = (geoRaw?.timezone as Record<string, unknown> | undefined) ?? {};
+  // 1. Authoritative Geolocation Consensus (IPinfo > proxycheck > ip-api.com > ipwho.is)
+  const ii = ipinfoRes.ok && ipinfoRes.data?.ip ? ipinfoRes.data : null;
+  const pcRaw =
+    proxycheckRes.ok && proxycheckRes.data?.status === 'ok'
+      ? (proxycheckRes.data[ip] as Record<string, unknown> | undefined) ?? null
+      : null;
+  const ia = ipApiComRes.ok && ipApiComRes.data?.status === 'success' ? ipApiComRes.data : null;
+  const iw = ipwhoisRes.ok && ipwhoisRes.data?.success !== false ? ipwhoisRes.data : null;
+  const iwConn = (iw?.connection as Record<string, unknown> | undefined) ?? {};
+  const iwTz = (iw?.timezone as Record<string, unknown> | undefined) ?? {};
+  const iiCoords = parseLocCoords(ii?.loc);
+  const pcCurrency = (pcRaw?.currency as Record<string, unknown> | undefined) ?? {};
 
   const geolocation: GeolocationInfo = {
-    continent: typeof geoRaw?.continent === 'string' ? geoRaw.continent : null,
-    continentCode: typeof geoRaw?.continent_code === 'string' ? geoRaw.continent_code : null,
-    country: typeof geoRaw?.country === 'string' ? geoRaw.country : null,
-    countryCode: typeof geoRaw?.country_code === 'string' ? geoRaw.country_code : null,
-    region: typeof geoRaw?.region === 'string' ? geoRaw.region : null,
-    regionCode: typeof geoRaw?.region_code === 'string' ? geoRaw.region_code : null,
-    city: typeof geoRaw?.city === 'string' ? geoRaw.city : null,
-    postal: typeof geoRaw?.postal === 'string' && geoRaw.postal ? geoRaw.postal : null,
-    latitude: typeof geoRaw?.latitude === 'number' ? geoRaw.latitude : null,
-    longitude: typeof geoRaw?.longitude === 'number' ? geoRaw.longitude : null,
-    isEu: typeof geoRaw?.is_eu === 'boolean' ? geoRaw.is_eu : null,
-    callingCode: typeof geoRaw?.calling_code === 'string' ? geoRaw.calling_code : null,
-    timezoneId: typeof tzRaw?.id === 'string' ? tzRaw.id : null,
-    timezoneAbbr: typeof tzRaw?.abbr === 'string' ? tzRaw.abbr : null,
-    timezoneUtcOffset: typeof tzRaw?.utc === 'string' ? tzRaw.utc : null,
+    continent:
+      (typeof pcRaw?.continent === 'string' ? pcRaw.continent : null) ??
+      ia?.continent ??
+      (typeof iw?.continent === 'string' ? iw.continent : null),
+    continentCode:
+      (typeof pcRaw?.continentcode === 'string' ? pcRaw.continentcode : null) ??
+      ia?.continentCode ??
+      (typeof iw?.continent_code === 'string' ? iw.continent_code : null),
+    country:
+      (typeof pcRaw?.country === 'string' ? pcRaw.country : null) ??
+      ia?.country ??
+      (typeof iw?.country === 'string' ? iw.country : null) ??
+      ii?.country ??
+      null,
+    countryCode:
+      ii?.country ??
+      (typeof pcRaw?.isocode === 'string' ? pcRaw.isocode : null) ??
+      ia?.countryCode ??
+      (typeof iw?.country_code === 'string' ? iw.country_code : null),
+    region:
+      ii?.region ??
+      (typeof pcRaw?.region === 'string' ? pcRaw.region : null) ??
+      ia?.regionName ??
+      (typeof iw?.region === 'string' ? iw.region : null),
+    regionCode:
+      (typeof pcRaw?.regioncode === 'string' ? pcRaw.regioncode : null) ??
+      (typeof iw?.region_code === 'string' ? iw.region_code : null),
+    city:
+      ii?.city ??
+      (typeof pcRaw?.city === 'string' ? pcRaw.city : null) ??
+      ia?.city ??
+      (typeof iw?.city === 'string' ? iw.city : null),
+    postal:
+      ii?.postal ??
+      (typeof pcRaw?.postcode === 'string' ? pcRaw.postcode : null) ??
+      (ia?.zip || null) ??
+      (typeof iw?.postal === 'string' && iw.postal ? iw.postal : null),
+    latitude:
+      iiCoords.lat ??
+      (typeof pcRaw?.latitude === 'number' ? pcRaw.latitude : null) ??
+      (typeof ia?.lat === 'number' ? ia.lat : null) ??
+      (typeof iw?.latitude === 'number' ? iw.latitude : null),
+    longitude:
+      iiCoords.lon ??
+      (typeof pcRaw?.longitude === 'number' ? pcRaw.longitude : null) ??
+      (typeof ia?.lon === 'number' ? ia.lon : null) ??
+      (typeof iw?.longitude === 'number' ? iw.longitude : null),
+    isEu: typeof iw?.is_eu === 'boolean' ? iw.is_eu : null,
+    callingCode: typeof iw?.calling_code === 'string' ? iw.calling_code : null,
+    currencyCode:
+      (typeof pcCurrency.code === 'string' ? pcCurrency.code : null) ?? ia?.currency ?? null,
+    currencyName: typeof pcCurrency.name === 'string' ? pcCurrency.name : null,
+    timezoneId:
+      ii?.timezone ??
+      (typeof pcRaw?.timezone === 'string' ? pcRaw.timezone : null) ??
+      ia?.timezone ??
+      (typeof iwTz?.id === 'string' ? iwTz.id : null),
+    timezoneAbbr: typeof iwTz?.abbr === 'string' ? iwTz.abbr : null,
+    timezoneUtcOffset: typeof iwTz?.utc === 'string' ? iwTz.utc : null,
   };
 
-  // 2. Parse Shodan InternetDB (Open Ports, CPEs, Vulnerabilities, Hostnames, Tags)
-  const shodanData = shodanRes.ok ? shodanRes.data : null;
-  const openPorts: OpenPortEntry[] = Array.isArray(shodanData?.ports)
-    ? [...shodanData.ports].sort((a, b) => a - b).map(mapPort)
-    : [];
-  const cpes: ParsedCpe[] = Array.isArray(shodanData?.cpes)
-    ? shodanData.cpes.map(parseCpeString)
-    : [];
-  const vulnerabilities: VulnerabilityEntry[] = Array.isArray(shodanData?.vulns)
-    ? mapVulnerabilities(shodanData.vulns)
-    : [];
-  const shodanHostnames = Array.isArray(shodanData?.hostnames) ? shodanData.hostnames : [];
-  const shodanTags = Array.isArray(shodanData?.tags) ? shodanData.tags : [];
+  // 2. Merge Open Ports, CPEs, CVEs across Shodan InternetDB + Full Shodan + Censys + Criminal IP
+  const shodanIdb = shodanIdbRes.ok ? shodanIdbRes.data : null;
+  const shodanFull = shodanFullRes.ok ? shodanFullRes.data : null;
+  const mergedPortNums = Array.from(
+    new Set([
+      ...(Array.isArray(shodanIdb?.ports) ? shodanIdb.ports : []),
+      ...(Array.isArray(shodanFull?.ports) ? shodanFull.ports : []),
+      ...extraProviders.extraPorts,
+    ])
+  ).sort((a, b) => a - b);
 
-  // 3. Parse Network, BGP, RIPEstat, RDAP
+  const openPorts: OpenPortEntry[] = mergedPortNums.map(mapPort);
+  const cpes: ParsedCpe[] = Array.isArray(shodanIdb?.cpes)
+    ? shodanIdb.cpes.map(parseCpeString)
+    : [];
+  const mergedVulnIds = Array.from(
+    new Set([
+      ...(Array.isArray(shodanIdb?.vulns) ? shodanIdb.vulns : []),
+      ...(Array.isArray(shodanFull?.vulns) ? shodanFull.vulns : []),
+    ])
+  );
+  const vulnerabilities: VulnerabilityEntry[] = mapVulnerabilities(mergedVulnIds);
+  const shodanHostnames = Array.from(
+    new Set([
+      ...(Array.isArray(shodanIdb?.hostnames) ? shodanIdb.hostnames : []),
+      ...(Array.isArray(shodanFull?.hostnames) ? shodanFull.hostnames : []),
+    ])
+  );
+  const shodanTags = Array.from(
+    new Set([
+      ...(Array.isArray(shodanIdb?.tags) ? shodanIdb.tags : []),
+      ...(Array.isArray(shodanFull?.tags) ? shodanFull.tags : []),
+    ])
+  );
+
+  // 3. Fused Privacy / VPN / Proxy / Tor / Relay / Hosting / Mobile / Anycast Detection
+  const pcType = typeof pcRaw?.type === 'string' ? pcRaw.type : null;
+  const pcTypeLower = (pcType ?? '').toLowerCase();
+  const pcProxyFlag = pcRaw?.proxy === 'yes';
+  const pcOperatorRaw = (pcRaw?.operator as Record<string, unknown> | undefined) ?? null;
+  const pcPolicies = (pcOperatorRaw?.policies as Record<string, unknown> | undefined) ?? {};
+  const torDnsblHit = dnsblChecks.some((c) => c.zone === 'tor.dan.me.uk' && c.status === 'listed');
+  const lowerShodanTags = shodanTags.map((t) => t.toLowerCase());
+
+  const vpnOperator: VpnOperatorInfo | null =
+    pcOperatorRaw && typeof pcOperatorRaw.name === 'string'
+      ? {
+          name: pcOperatorRaw.name,
+          url:
+            typeof pcOperatorRaw.url === 'string' && pcOperatorRaw.url.startsWith('https://')
+              ? pcOperatorRaw.url
+              : null,
+          anonymity: typeof pcOperatorRaw.anonymity === 'string' ? pcOperatorRaw.anonymity : null,
+          popularity:
+            typeof pcOperatorRaw.popularity === 'string' ? pcOperatorRaw.popularity : null,
+          protocols: Array.isArray(pcOperatorRaw.protocols)
+            ? pcOperatorRaw.protocols.filter((p): p is string => typeof p === 'string')
+            : [],
+          loggingPolicy: typeof pcPolicies.logging === 'string' ? pcPolicies.logging : null,
+          adFiltering: typeof pcPolicies.ad_filtering === 'string' ? pcPolicies.ad_filtering : null,
+          anonymousPayments:
+            typeof pcPolicies.anonymous_payments === 'string'
+              ? pcPolicies.anonymous_payments
+              : null,
+        }
+      : null;
+
+  const isTor =
+    pcTypeLower === 'tor' ||
+    torDnsblHit ||
+    extraProviders.isTor ||
+    lowerShodanTags.includes('tor') ||
+    (ii?.hostname ?? '').toLowerCase().includes('tor-exit');
+  const isVpn =
+    pcTypeLower === 'vpn' ||
+    Boolean(vpnOperator) ||
+    extraProviders.isVpn ||
+    lowerShodanTags.includes('vpn');
+  const isRelay =
+    pcTypeLower.includes('relay') ||
+    (ia?.org ?? '').toLowerCase().includes('private relay') ||
+    (ii?.hostname ?? '').toLowerCase().includes('icloud-content');
+  const isProxy =
+    pcProxyFlag ||
+    Boolean(ia?.proxy) ||
+    extraProviders.isProxy ||
+    lowerShodanTags.includes('proxy') ||
+    isVpn ||
+    isTor;
+  const isHosting =
+    Boolean(ia?.hosting) ||
+    extraProviders.isHosting ||
+    pcTypeLower === 'hosting' ||
+    pcTypeLower === 'datacenter' ||
+    lowerShodanTags.includes('cloud');
+  const isMobile = Boolean(ia?.mobile) || extraProviders.isMobile || pcTypeLower === 'wireless';
+  const isAnycast = Boolean(ii?.anycast);
+  const isAnonymous = isVpn || isProxy || isTor || isRelay;
+
+  const privacy: PrivacyDetection = {
+    isAnonymous,
+    isVpn,
+    isProxy,
+    isTor,
+    isRelay,
+    isHosting,
+    isMobile,
+    isAnycast,
+    usageType:
+      pcType ??
+      (isTor
+        ? 'Tor Exit Node'
+        : isVpn
+        ? 'VPN'
+        : isHosting
+        ? 'Hosting / Datacenter'
+        : isMobile
+        ? 'Mobile / Cellular'
+        : 'Residential / ISP'),
+    serviceName: vpnOperator?.name ?? (isTor ? 'Tor Network' : null),
+    vpnOperator,
+  };
+
+  // 4. Network, BGP, RIPEstat, RDAP
   const rdapInfo = extractRdapDetails(rdapRes.ok ? rdapRes.data : null);
   const ripeAsns = ripeNetRes.ok ? ripeNetRes.data?.data?.asns ?? [] : [];
   const ripePrefix = ripeNetRes.ok ? ripeNetRes.data?.data?.prefix ?? null : null;
   const ripeAbuse = ripeAbuseRes.ok ? ripeAbuseRes.data?.data?.abuse_contacts?.[0] ?? null : null;
+  const iiOrg = parseIpinfoOrg(ii?.org);
 
   const rawAsn =
-    typeof connRaw.asn === 'number' && connRaw.asn > 0
-      ? `AS${connRaw.asn}`
-      : ripeAsns[0]
-      ? `AS${ripeAsns[0]}`
-      : null;
+    iiOrg.asn ??
+    (typeof pcRaw?.asn === 'string' ? pcRaw.asn : null) ??
+    (typeof iwConn.asn === 'number' && iwConn.asn > 0 ? `AS${iwConn.asn}` : null) ??
+    (ripeAsns[0] ? `AS${ripeAsns[0]}` : null);
 
-  const mergedHostnames = Array.from(new Set([...ptrRecords, ...shodanHostnames]));
+  const allHostnames = Array.from(
+    new Set(
+      [
+        ...ptrRecords,
+        ...(ii?.hostname ? [ii.hostname] : []),
+        ...(ia?.reverse ? [ia.reverse] : []),
+        ...(typeof pcRaw?.hostname === 'string' ? [pcRaw.hostname] : []),
+        ...shodanHostnames,
+      ].filter(Boolean)
+    )
+  );
 
   const network: NetworkInfo = {
     asn: rawAsn,
-    org: typeof connRaw.org === 'string' && connRaw.org ? connRaw.org : rdapInfo.name,
-    isp: typeof connRaw.isp === 'string' && connRaw.isp ? connRaw.isp : null,
-    domain: typeof connRaw.domain === 'string' && connRaw.domain ? connRaw.domain : null,
-    announcedPrefix: ripePrefix ?? rdapInfo.cidrs[0] ?? null,
+    asName: ia?.asname ?? null,
+    org:
+      (typeof pcRaw?.organisation === 'string' ? pcRaw.organisation : null) ??
+      ia?.org ??
+      iiOrg.orgName ??
+      (typeof iwConn.org === 'string' && iwConn.org ? iwConn.org : null) ??
+      rdapInfo.name,
+    isp:
+      (typeof pcRaw?.provider === 'string' ? pcRaw.provider : null) ??
+      ia?.isp ??
+      (typeof iwConn.isp === 'string' && iwConn.isp ? iwConn.isp : null) ??
+      iiOrg.orgName,
+    domain: typeof iwConn.domain === 'string' && iwConn.domain ? iwConn.domain : null,
+    announcedPrefix:
+      ripePrefix ??
+      (typeof pcRaw?.range === 'string' ? pcRaw.range : null) ??
+      rdapInfo.cidrs[0] ??
+      null,
     abuseEmail: ripeAbuse ?? rdapInfo.abuseEmail,
     rir: rdapInfo.rir,
     rdapHandle: rdapInfo.handle,
@@ -800,12 +1209,19 @@ export async function lookupIpIntelligence(
     rdapRange: rdapInfo.range,
     rdapCidrs: rdapInfo.cidrs,
     rdapStatus: rdapInfo.status,
-    ptrRecords,
-    hostnames: mergedHostnames,
+    ptrRecords:
+      ptrRecords.length > 0
+        ? ptrRecords
+        : ii?.hostname
+        ? [ii.hostname]
+        : ia?.reverse
+        ? [ia.reverse]
+        : [],
+    hostnames: allHostnames,
     tags: shodanTags,
   };
 
-  // 4. Parse GreyNoise Community API
+  // 5. GreyNoise Community
   const gnData = greynoiseRes.data;
   const gnAvailable =
     ipVersion === 4 && (greynoiseRes.status === 200 || greynoiseRes.status === 404) && gnData !== null;
@@ -832,7 +1248,7 @@ export async function lookupIpIntelligence(
     link: safeGnLink ?? (ipVersion === 4 ? `https://viz.greynoise.io/ip/${encodedIp}` : null),
   };
 
-  // 5. Parse AlienVault OTX Threat Pulses
+  // 6. AlienVault OTX
   const otxData = otxRes.ok ? otxRes.data : null;
   const otxValidations: OtxValidation[] = Array.isArray(otxData?.validation)
     ? otxData.validation
@@ -868,65 +1284,257 @@ export async function lookupIpIntelligence(
     targetedCountries: Array.isArray(p.targeted_countries) ? p.targeted_countries : [],
     industries: Array.isArray(p.industries) ? p.industries : [],
     indicatorCount: typeof p.indicator_count === 'number' ? p.indicator_count : 0,
-    url: p.id ? `https://otx.alienvault.com/pulse/${encodeURIComponent(p.id)}` : `https://otx.alienvault.com/indicator/ip/${encodedIp}`,
+    url: p.id
+      ? `https://otx.alienvault.com/pulse/${encodeURIComponent(p.id)}`
+      : `https://otx.alienvault.com/indicator/ip/${encodedIp}`,
   }));
 
   const otxPulseCount =
     typeof otxData?.pulse_info?.count === 'number' ? otxData.pulse_info.count : otxPulses.length;
+  const otxMalwareCount =
+    otxMalwareRes.ok && typeof otxMalwareRes.data?.count === 'number'
+      ? otxMalwareRes.data.count
+      : 0;
   const otxValidatedBenign = otxValidations.some((v) =>
     /whitelist|akamai|cloudflare|google|rfc|false/i.test(`${v.source} ${v.name} ${v.message}`)
   );
 
-  // 6. DNSBL summary & Verdict
+  // 7. Community feeds (CINS Army + Feodo Tracker) — ignore feeds that failed to load
+  const communityFeeds: CommunityFeedHit[] = [
+    ...(localFeeds.feodoTracker.feedLoaded
+      ? [
+          {
+            feed: 'Abuse.ch Feodo Tracker (Botnet C2)',
+            listed: localFeeds.feodoTracker.listed,
+            detail: localFeeds.feodoTracker.listed
+              ? `${localFeeds.feodoTracker.malware ?? 'Botnet C2'} (${localFeeds.feodoTracker.status ?? 'active'})`
+              : 'Not listed in active C2 feed',
+          },
+        ]
+      : []),
+    ...(localFeeds.cinsArmy.feedLoaded
+      ? [
+          {
+            feed: 'CINS Army Active Malicious IPs',
+            listed: localFeeds.cinsArmy.listed,
+            detail: localFeeds.cinsArmy.listed
+              ? 'Listed in CINS active hostile scanner/attacker blocklist'
+              : 'Not listed in CINS blocklist',
+          },
+        ]
+      : []),
+  ];
+
+  // 8. Assemble Complete 11-Provider Intelligence Matrix (exact order requested)
+  const greynoiseProvider: ProviderEngineResult = {
+    id: 'greynoise',
+    name: 'GreyNoise',
+    website: 'https://www.greynoise.io/',
+    lookupUrl: `https://viz.greynoise.io/ip/${encodedIp}`,
+    status: gnAvailable ? 'live' : 'unavailable',
+    verdict: !gnAvailable
+      ? 'unobserved'
+      : greynoise.classification === 'malicious'
+      ? 'malicious'
+      : greynoise.riot || greynoise.classification === 'benign'
+      ? 'benign'
+      : greynoise.noise
+      ? 'suspicious'
+      : 'clean',
+    score: gnAvailable
+      ? greynoise.classification === 'malicious'
+        ? 'Malicious'
+        : greynoise.riot
+        ? 'RIOT Benign'
+        : greynoise.noise
+        ? 'Scanner Noise'
+        : 'Not Observed'
+      : null,
+    summary:
+      !gnAvailable
+        ? greynoise.message
+        : greynoise.message && greynoise.message.toLowerCase() !== 'success'
+        ? greynoise.message
+        : greynoise.classification === 'malicious'
+        ? `Observed malicious internet activity${greynoise.name ? ` (${greynoise.name})` : ''}.`
+        : greynoise.riot
+        ? `Verified benign business service${greynoise.name ? ` (${greynoise.name})` : ''}.`
+        : greynoise.noise
+        ? `Observed mass internet scanning${greynoise.name ? ` (${greynoise.name})` : ''}.`
+        : 'IP not observed scanning the internet.',
+    highlights: [
+      ...(greynoise.name ? [greynoise.name] : []),
+      ...(greynoise.noise ? ['Mass Internet Scanner'] : []),
+      ...(greynoise.riot ? ['Verified Common Service'] : []),
+    ],
+    secretName: greynoiseKey ? undefined : 'GREYNOISE_API_KEY',
+  };
+
+  const shodanProvider: ProviderEngineResult = {
+    id: 'shodan',
+    name: 'Shodan',
+    website: 'https://www.shodan.io/',
+    lookupUrl: `https://www.shodan.io/host/${encodedIp}`,
+    status: shodanIdbRes.ok || shodanIdbRes.status === 404 || shodanFullRes.ok ? 'live' : 'unavailable',
+    verdict: lowerShodanTags.some((t) => ['compromised', 'malware', 'c2'].includes(t))
+      ? 'malicious'
+      : vulnerabilities.length >= 5 || openPorts.some((p) => p.exposure === 'high')
+      ? 'suspicious'
+      : openPorts.length > 0
+      ? 'benign'
+      : 'unobserved',
+    score: `${openPorts.length} ports · ${vulnerabilities.length} CVEs`,
+    summary:
+      openPorts.length > 0
+        ? `Open: ${openPorts.slice(0, 6).map((p) => p.port).join(', ')}${openPorts.length > 6 ? '…' : ''}`
+        : 'No open ports indexed in Shodan InternetDB',
+    highlights: [
+      ...shodanTags.slice(0, 4),
+      ...(cpes.length > 0 ? [`${cpes.length} CPE fingerprints`] : []),
+    ],
+  };
+
+  const otxProvider: ProviderEngineResult = {
+    id: 'otx',
+    name: 'AlienVault OTX',
+    website: 'https://otx.alienvault.com/',
+    lookupUrl: `https://otx.alienvault.com/indicator/ip/${encodedIp}`,
+    status: otxRes.ok ? 'live' : 'unavailable',
+    verdict: !otxRes.ok
+      ? 'unobserved'
+      : otxMalwareCount > 0 || (otxPulseCount >= 5 && !otxValidatedBenign)
+      ? 'malicious'
+      : otxPulseCount > 0 && !otxValidatedBenign
+      ? 'suspicious'
+      : otxValidatedBenign
+      ? 'benign'
+      : 'clean',
+    score: `${otxPulseCount} pulses`,
+    summary:
+      otxPulseCount > 0
+        ? `Referenced in ${otxPulseCount} threat pulse${otxPulseCount === 1 ? '' : 's'}${otxMalwareCount > 0 ? ` · ${otxMalwareCount} malware samples` : ''}`
+        : '0 threat pulses found in AlienVault OTX',
+    highlights: [
+      ...(otxValidatedBenign ? ['Allowlisted / Validated'] : []),
+      ...(otxPulses[0]?.name ? [`Latest: ${otxPulses[0].name}`] : []),
+    ],
+  };
+
+  const allProviders: ProviderEngineResult[] = [
+    extraProviders.providers.abuseipdb,
+    extraProviders.providers.virustotal,
+    greynoiseProvider,
+    extraProviders.providers.talos,
+    extraProviders.providers.criminalip,
+    shodanProvider,
+    otxProvider,
+    extraProviders.providers.ipqs,
+    extraProviders.providers.pulsedive,
+    extraProviders.providers.censys,
+  ];
+  const providers: ProviderEngineResult[] = allProviders.filter((p) => p.status === 'live');
+
+  // 9. Multi-Engine Composite Reputation Risk Score (0-100)
   const dnsblListed = dnsblChecks.filter((c) => c.status === 'listed');
   const highExposurePorts = openPorts.filter((p) => p.exposure === 'high');
+  const pcRiskScore = typeof pcRaw?.risk === 'number' ? pcRaw.risk : null;
+  const pdNumeric = pulsediveRiskToNumeric(extraProviders.pulsediveRisk);
+  const pcDevices = (pcRaw?.devices as Record<string, unknown> | undefined) ?? {};
+
+  const scoreCandidates: Array<{ score: number; label: string }> = [];
+  if (pcRiskScore !== null) scoreCandidates.push({ score: pcRiskScore, label: 'proxycheck.io' });
+  if (pdNumeric !== null && extraProviders.pulsedive.available && extraProviders.pulsediveRisk !== 'none') {
+    scoreCandidates.push({ score: pdNumeric, label: 'Pulsedive' });
+  }
+  if (extraProviders.abuseConfidenceScore !== null) {
+    scoreCandidates.push({ score: extraProviders.abuseConfidenceScore, label: 'AbuseIPDB' });
+  }
+  if (extraProviders.ipqsFraudScore !== null) {
+    scoreCandidates.push({ score: extraProviders.ipqsFraudScore, label: 'IPQualityScore' });
+  }
+  if (extraProviders.vtMalicious !== null && extraProviders.vtMalicious > 0) {
+    scoreCandidates.push({
+      score: Math.min(100, 45 + extraProviders.vtMalicious * 12),
+      label: 'VirusTotal',
+    });
+  }
+  if (localFeeds.feodoTracker.listed || localFeeds.cinsArmy.listed) {
+    scoreCandidates.push({ score: 92, label: 'Threat Feeds' });
+  }
+
+  let compositeRisk: number | null = null;
+  let compositeSource: string | null = null;
+  if (scoreCandidates.length > 0) {
+    // Use the highest authoritative threat signal to avoid diluting real critical detections
+    const top = scoreCandidates.reduce((a, b) => (b.score > a.score ? b : a));
+    compositeRisk = top.score;
+    const uniqueSources = Array.from(new Set(scoreCandidates.map((c) => c.label)));
+    compositeSource = uniqueSources.join(' + ');
+  }
+
+  const isCompromised =
+    pcTypeLower.includes('compromised') ||
+    lowerShodanTags.includes('compromised') ||
+    localFeeds.feodoTracker.listed;
+  const isAbuser =
+    dnsblListed.length > 0 ||
+    localFeeds.cinsArmy.listed ||
+    localFeeds.feodoTracker.listed ||
+    greynoise.classification === 'malicious' ||
+    (extraProviders.abuseConfidenceScore !== null && extraProviders.abuseConfidenceScore >= 25) ||
+    isCompromised;
+
+  const riskLevel: ReputationSummary['riskLevel'] =
+    compositeRisk === null
+      ? isAbuser
+        ? 'high'
+        : 'unknown'
+      : compositeRisk >= 80
+      ? 'critical'
+      : compositeRisk >= 60
+      ? 'high'
+      : compositeRisk >= 30
+      ? 'moderate'
+      : 'low';
+
+  const reputation: ReputationSummary = {
+    riskScore: compositeRisk,
+    riskSource: compositeSource,
+    riskLevel,
+    isAbuser,
+    isScanner: greynoise.noise || extraProviders.isScanner,
+    isCompromised,
+    subnetDevices: typeof pcDevices.subnet === 'number' ? pcDevices.subnet : null,
+  };
 
   const verdict = buildVerdict({
+    privacy,
+    reputation,
     greynoise,
+    pulsediveRisk: extraProviders.pulsediveRisk,
     dnsblListed,
+    communityHits: communityFeeds,
     otxPulseCount,
+    otxMalwareCount,
     otxValidatedBenign,
     shodanTags,
     vulnCount: vulnerabilities.length,
     highExposurePorts,
+    vtMalicious: extraProviders.vtMalicious,
+    abuseScore: extraProviders.abuseConfidenceScore,
   });
 
+  const workingDnsblChecks = dnsblChecks.filter((c) => c.status !== 'unavailable');
+
   const sources: SourceStatus[] = [
-    {
-      name: 'ipwho.is',
-      ok: geoRaw !== null,
-      note: geoRaw ? 'Geolocation & ASN' : 'Unavailable',
-    },
-    {
-      name: 'Shodan InternetDB',
-      ok: shodanRes.ok || shodanRes.status === 404,
-      note: shodanRes.ok
-        ? `${openPorts.length} ports · ${vulnerabilities.length} CVEs`
-        : shodanRes.status === 404
-        ? 'No open ports indexed'
-        : 'Unavailable',
-    },
-    {
-      name: 'AlienVault OTX',
-      ok: otxRes.ok,
-      note: otxRes.ok ? `${otxPulseCount} threat pulses` : 'Unavailable',
-    },
-    {
-      name: 'GreyNoise Community',
-      ok: gnAvailable,
-      note: gnAvailable ? (greynoise.noise ? 'Scanner activity' : greynoise.riot ? 'RIOT benign' : 'Not observed') : 'Rate limited / IPv6',
-    },
-    {
-      name: 'DNSBL Live',
-      ok: dnsblChecks.some((c) => c.status !== 'unavailable'),
-      note: `${dnsblListed.length}/${dnsblChecks.filter((c) => c.status !== 'unavailable').length} listed`,
-    },
-    {
-      name: 'RIPEstat & RDAP',
-      ok: ripeNetRes.ok || rdapRes.ok,
-      note: ripePrefix ? ripePrefix : rdapInfo.handle ?? 'Registry data',
-    },
-  ];
+    { name: 'IPinfo', ok: ii !== null, note: ii ? `${ii.city ?? ii.country ?? 'Geo'}${ii.anycast ? ' · Anycast' : ''}` : 'Unavailable' },
+    { name: 'proxycheck.io', ok: pcRaw !== null, note: pcRaw !== null ? `Risk ${pcRiskScore ?? 0}/100 · ${pcType ?? 'Checked'}` : 'Unavailable' },
+    { name: 'Pulsedive', ok: extraProviders.pulsedive.available, note: extraProviders.pulsediveRisk ? `Risk: ${extraProviders.pulsediveRisk}` : 'Checked' },
+    { name: 'Shodan', ok: shodanIdbRes.ok || shodanIdbRes.status === 404 || shodanFullRes.ok, note: `${openPorts.length} ports · ${vulnerabilities.length} CVEs` },
+    { name: 'AlienVault OTX', ok: otxRes.ok, note: otxRes.ok ? `${otxPulseCount} pulses` : 'Unavailable' },
+    { name: 'GreyNoise', ok: gnAvailable, note: gnAvailable ? (greynoise.noise ? 'Scanner' : greynoise.riot ? 'RIOT' : 'Not observed') : 'Rate limited' },
+    { name: 'RIPEstat & RDAP', ok: ripeNetRes.ok || rdapRes.ok, note: ripePrefix ?? rdapInfo.handle ?? 'Registry' },
+  ].filter((s) => s.ok);
 
   const report: IpIntelligenceReport = {
     ip,
@@ -939,21 +1547,27 @@ export async function lookupIpIntelligence(
     queriedAt: new Date().toISOString(),
     cached: false,
     verdict,
+    privacy,
+    reputation,
     geolocation,
     network,
     openPorts,
     cpes,
     vulnerabilities,
     threatReports: {
+      providers,
+      pulsedive: extraProviders.pulsedive,
+      communityFeeds,
       greynoise,
       dnsbl: {
-        checked: dnsblChecks.filter((c) => c.status !== 'unavailable').length,
+        checked: workingDnsblChecks.length,
         listedCount: dnsblListed.length,
-        checks: dnsblChecks,
+        checks: workingDnsblChecks,
       },
       otx: {
         available: otxRes.ok,
         pulseCount: otxPulseCount,
+        malwareCount: otxMalwareCount,
         reputation: typeof otxData?.reputation === 'number' ? otxData.reputation : null,
         validations: otxValidations,
         pulses: otxPulses,
@@ -963,12 +1577,27 @@ export async function lookupIpIntelligence(
     sources,
   };
 
-  // Bounded TTL cache
   if (reportCache.size >= MAX_CACHE_ENTRIES) {
     const oldestKey = reportCache.keys().next().value;
     if (oldestKey) reportCache.delete(oldestKey);
   }
   reportCache.set(ip, { report, expiresAt: Date.now() + CACHE_TTL_MS });
+
+  const baseUpstreamCalls =
+    4 + // ipinfo, proxycheck, ip-api, ipwho.is
+    (ipVersion === 4 ? 2 : 0) + // shodan internetdb + greynoise
+    (shodanKey && ipVersion === 4 ? 1 : 0) +
+    2 + // OTX general + malware
+    2 + // RIPEstat network + abuse
+    1 + // ARIN RDAP
+    extraProviders.outboundCalls;
+
+  recordLookupEvent({
+    ip,
+    cached: false,
+    upstreamCalls: baseUpstreamCalls,
+    durationMs: Date.now() - lookupStartedAt,
+  });
 
   return report;
 }

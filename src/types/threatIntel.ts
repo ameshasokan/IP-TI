@@ -1,6 +1,7 @@
 export type ThreatVerdictLevel =
   | 'clean'
   | 'benign_service'
+  | 'anonymizer'
   | 'elevated'
   | 'high_risk'
   | 'reserved';
@@ -10,6 +11,41 @@ export interface ThreatVerdict {
   label: string;
   summary: string;
   reasons: string[];
+}
+
+export interface VpnOperatorInfo {
+  name: string;
+  url: string | null;
+  anonymity: string | null;
+  popularity: string | null;
+  protocols: string[];
+  loggingPolicy: string | null;
+  adFiltering: string | null;
+  anonymousPayments: string | null;
+}
+
+export interface PrivacyDetection {
+  isAnonymous: boolean;
+  isVpn: boolean;
+  isProxy: boolean;
+  isTor: boolean;
+  isRelay: boolean;
+  isHosting: boolean;
+  isMobile: boolean;
+  isAnycast: boolean;
+  usageType: string | null;
+  serviceName: string | null;
+  vpnOperator: VpnOperatorInfo | null;
+}
+
+export interface ReputationSummary {
+  riskScore: number | null;
+  riskSource: string | null;
+  riskLevel: 'low' | 'moderate' | 'high' | 'critical' | 'unknown';
+  isAbuser: boolean;
+  isScanner: boolean;
+  isCompromised: boolean;
+  subnetDevices: number | null;
 }
 
 export interface GeolocationInfo {
@@ -25,6 +61,8 @@ export interface GeolocationInfo {
   longitude: number | null;
   isEu: boolean | null;
   callingCode: string | null;
+  currencyCode: string | null;
+  currencyName: string | null;
   timezoneId: string | null;
   timezoneAbbr: string | null;
   timezoneUtcOffset: string | null;
@@ -32,6 +70,7 @@ export interface GeolocationInfo {
 
 export interface NetworkInfo {
   asn: string | null;
+  asName: string | null;
   org: string | null;
   isp: string | null;
   domain: string | null;
@@ -84,6 +123,45 @@ export interface GreyNoiseReport {
   link: string | null;
 }
 
+export interface PulsediveReport {
+  available: boolean;
+  risk: string | null;
+  riskRecommended: string | null;
+  lastSeen: string | null;
+  threats: Array<{ name: string; category: string; risk: string }>;
+  feeds: Array<{ name: string; organization: string; category: string }>;
+  riskFactors: Array<{ description: string; risk: string }>;
+  url: string;
+}
+
+export interface CommunityFeedHit {
+  feed: string;
+  listed: boolean;
+  detail: string;
+}
+
+export type ProviderStatus = 'live' | 'needs_key' | 'portal_only' | 'unavailable';
+export type ProviderVerdict =
+  | 'malicious'
+  | 'suspicious'
+  | 'benign'
+  | 'clean'
+  | 'unobserved'
+  | 'unconfigured';
+
+export interface ProviderEngineResult {
+  id: string;
+  name: string;
+  website: string;
+  lookupUrl: string;
+  status: ProviderStatus;
+  verdict: ProviderVerdict;
+  score: string | null;
+  summary: string;
+  highlights: string[];
+  secretName?: string;
+}
+
 export interface DnsblCheck {
   zone: string;
   provider: string;
@@ -117,6 +195,9 @@ export interface OtxValidation {
 }
 
 export interface ThreatIntelReports {
+  providers: ProviderEngineResult[];
+  pulsedive: PulsediveReport;
+  communityFeeds: CommunityFeedHit[];
   greynoise: GreyNoiseReport;
   dnsbl: {
     checked: number;
@@ -126,6 +207,7 @@ export interface ThreatIntelReports {
   otx: {
     available: boolean;
     pulseCount: number;
+    malwareCount: number;
     reputation: number | null;
     validations: OtxValidation[];
     pulses: OtxPulseReport[];
@@ -150,6 +232,8 @@ export interface IpIntelligenceReport {
   queriedAt: string;
   cached: boolean;
   verdict: ThreatVerdict;
+  privacy: PrivacyDetection;
+  reputation: ReputationSummary;
   geolocation: GeolocationInfo;
   network: NetworkInfo;
   openPorts: OpenPortEntry[];
@@ -166,7 +250,70 @@ export interface LookupHistoryItem {
   city: string | null;
   verdictLevel: ThreatVerdictLevel;
   verdictLabel: string;
+  isVpnOrProxy: boolean;
+  riskScore: number | null;
   openPortCount: number;
   pulseCount: number;
   queriedAt: string;
 }
+
+export interface ProviderQuotaInfo {
+  used: number | null;
+  remaining: number | null;
+  limit: number | null;
+  period: string | null;
+  resetsAt: string | null;
+  plan: string | null;
+  note: string | null;
+  source: 'live_api' | 'response_header' | 'tracked';
+  updatedAt: string | null;
+}
+
+export interface ProviderUsageEntry {
+  id: string;
+  name: string;
+  category: 'threat_intel' | 'geo_privacy' | 'network';
+  tier: 'keyed' | 'public';
+  configured: boolean;
+  keyEnvVar: string | null;
+  dashboardUrl: string;
+  totalCalls: number;
+  successCalls: number;
+  errorCalls: number;
+  rateLimitedCalls: number;
+  avgLatencyMs: number | null;
+  lastStatus: number | null;
+  lastCalledAt: string | null;
+  lastError: string | null;
+  quota: ProviderQuotaInfo;
+}
+
+export interface LookupUsageEvent {
+  ip: string;
+  cached: boolean;
+  upstreamCalls: number;
+  durationMs: number;
+  timestamp: string;
+}
+
+export interface ApiUsageSnapshot {
+  generatedAt: string;
+  trackingStartedAt: string;
+  probedAt: string | null;
+  summary: {
+    totalLookups: number;
+    liveLookups: number;
+    cacheHits: number;
+    estimatedCallsSaved: number;
+    activeCacheEntries: number;
+    totalOutboundCalls: number;
+    totalSuccessCalls: number;
+    totalErrorCalls: number;
+    totalRateLimitedCalls: number;
+    configuredKeyedCount: number;
+    totalKeyedCount: number;
+  };
+  providers: ProviderUsageEntry[];
+  recentLookups: LookupUsageEvent[];
+}
+

@@ -13,6 +13,7 @@ interface GeoWorldMapProps {
   city: string | null;
   country: string | null;
   verdictLevel: string;
+  embedded?: boolean;
 }
 
 const VIEW_WIDTH = 760;
@@ -24,6 +25,7 @@ export function GeoWorldMap({
   city,
   country,
   verdictLevel,
+  embedded = false,
 }: GeoWorldMapProps) {
   const [zoom, setZoom] = useState<number>(1);
   const [centerOffset, setCenterOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -93,21 +95,27 @@ export function GeoWorldMap({
 
   const markerTone =
     verdictLevel === 'high_risk'
-      ? 'fill-red-600 stroke-red-500'
-      : verdictLevel === 'elevated'
-      ? 'fill-amber-600 stroke-amber-500'
-      : 'fill-sky-600 stroke-sky-500';
+      ? 'fill-red-500 stroke-red-400'
+      : verdictLevel === 'elevated' || verdictLevel === 'anonymizer'
+      ? 'fill-amber-500 stroke-amber-400'
+      : 'fill-sky-500 stroke-sky-400';
 
   const locationLabel = [city, country].filter(Boolean).join(', ');
 
   return (
-    <div className="flex flex-col border border-slate-200 dark:border-slate-800 rounded-lg bg-slate-50/70 dark:bg-slate-900/60 overflow-hidden">
-      <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+    <div
+      className={
+        embedded
+          ? 'flex flex-col bg-slate-50/70 dark:bg-[#060608] overflow-hidden'
+          : 'flex flex-col flex-1 border border-slate-200/90 dark:border-zinc-800/80 rounded-xl bg-slate-50/70 dark:bg-[#060608] shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.035)] overflow-hidden'
+      }
+    >
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 dark:border-zinc-800/80 bg-slate-50 dark:bg-[#050506]">
         <div className="min-w-0">
-          <p className="text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
-            {locationLabel || 'Spatial Geolocation Plot'}
+          <p className="text-sm font-semibold text-slate-900 dark:text-zinc-100 truncate">
+            {locationLabel || 'Geolocation Plot'}
           </p>
-          <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+          <p className="text-[11px] font-mono text-slate-500 dark:text-zinc-400">
             {formatCoordinates(latitude, longitude)}
           </p>
         </div>
@@ -117,7 +125,7 @@ export function GeoWorldMap({
             <button
               type="button"
               onClick={focusedOnTarget ? handleReset : handleFocusTarget}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               title="Focus on target coordinates"
             >
               <Crosshair className="w-3.5 h-3.5" aria-hidden="true" />
@@ -128,7 +136,7 @@ export function GeoWorldMap({
             type="button"
             onClick={handleZoomIn}
             aria-label="Zoom in map"
-            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            className="p-1.5 rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
@@ -136,7 +144,7 @@ export function GeoWorldMap({
             type="button"
             onClick={handleZoomOut}
             aria-label="Zoom out map"
-            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            className="p-1.5 rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer"
           >
             <Minus className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
@@ -144,14 +152,14 @@ export function GeoWorldMap({
             type="button"
             onClick={handleReset}
             aria-label="Reset map view"
-            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            className="p-1.5 rounded-md border border-slate-200 dark:border-zinc-800 bg-white dark:bg-[#0A0A0C] text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-900 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
           </button>
         </div>
       </div>
 
-      <div className="relative w-full aspect-[760/390] bg-slate-100/80 dark:bg-slate-950/90 overflow-hidden select-none">
+      <div className="relative w-full aspect-[760/340] bg-slate-100/80 dark:bg-[#020202] overflow-hidden select-none">
         <svg
           viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
           className="w-full h-full block"
@@ -171,7 +179,7 @@ export function GeoWorldMap({
             <path
               d={graticulePath}
               fill="none"
-              className="stroke-slate-300/60 dark:stroke-slate-800/80"
+              className="stroke-slate-300/60 dark:stroke-zinc-900"
               strokeWidth={0.5 / zoom}
             />
 
@@ -179,7 +187,7 @@ export function GeoWorldMap({
               <path
                 key={c.id}
                 d={c.d}
-                className="fill-slate-200 dark:fill-slate-800/90 stroke-slate-300 dark:stroke-slate-700"
+                className="fill-slate-200 dark:fill-[#18181B] stroke-slate-300 dark:stroke-zinc-800"
                 strokeWidth={0.55 / zoom}
               />
             ))}
@@ -226,8 +234,8 @@ export function GeoWorldMap({
         </svg>
 
         {!projectedPoint && (
-          <div className="absolute inset-0 flex items-center justify-center bg-slate-50/75 dark:bg-slate-950/75">
-            <p className="text-sm text-slate-600 dark:text-slate-400">
+          <div className="absolute inset-0 flex items-center justify-center bg-slate-50/75 dark:bg-black/80">
+            <p className="text-sm text-slate-600 dark:text-zinc-400">
               No public geographic coordinates available for this IP address.
             </p>
           </div>

@@ -1,0 +1,238 @@
+import { useMemo, useState } from 'react';
+import { geoGraticule10, geoNaturalEarth1, geoPath } from 'd3-geo';
+import { feature } from 'topojson-client';
+import type { Topology, GeometryCollection } from 'topojson-specification';
+import type { FeatureCollection, Geometry } from 'geojson';
+import worldAtlas from 'world-atlas/countries-110m.json';
+import { Crosshair, Minus, Plus, RotateCcw } from 'lucide-react';
+import { formatCoordinates } from '../utils/formatters';
+
+interface GeoWorldMapProps {
+  latitude: number | null;
+  longitude: number | null;
+  city: string | null;
+  country: string | null;
+  verdictLevel: string;
+}
+
+const VIEW_WIDTH = 760;
+const VIEW_HEIGHT = 390;
+
+export function GeoWorldMap({
+  latitude,
+  longitude,
+  city,
+  country,
+  verdictLevel,
+}: GeoWorldMapProps) {
+  const [zoom, setZoom] = useState<number>(1);
+  const [centerOffset, setCenterOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [focusedOnTarget, setFocusedOnTarget] = useState<boolean>(false);
+
+  const { countries, graticulePath, projectedPoint } = useMemo(() => {
+    const projection = geoNaturalEarth1()
+      .scale(142)
+      .translate([VIEW_WIDTH / 2, VIEW_HEIGHT / 2 + 12]);
+    const pathGenerator = geoPath(projection);
+
+    const topology = worldAtlas as unknown as Topology<{
+      countries: GeometryCollection;
+    }>;
+    const geoJson = feature(
+      topology,
+      topology.objects.countries
+    ) as unknown as FeatureCollection<Geometry>;
+
+    const countryPaths = geoJson.features.map((f, idx) => ({
+      id: String(f.id ?? idx),
+      d: pathGenerator(f) ?? '',
+    }));
+
+    const graticule = pathGenerator(geoGraticule10()) ?? '';
+    const point =
+      latitude !== null && longitude !== null ? projection([longitude, latitude]) : null;
+
+    return {
+      countries: countryPaths,
+      graticulePath: graticule,
+      projectedPoint: point,
+    };
+  }, [latitude, longitude]);
+
+  const handleFocusTarget = () => {
+    if (!projectedPoint) return;
+    const nextZoom = 3.2;
+    setZoom(nextZoom);
+    setCenterOffset({
+      x: VIEW_WIDTH / 2 - projectedPoint[0],
+      y: VIEW_HEIGHT / 2 - projectedPoint[1],
+    });
+    setFocusedOnTarget(true);
+  };
+
+  const handleReset = () => {
+    setZoom(1);
+    setCenterOffset({ x: 0, y: 0 });
+    setFocusedOnTarget(false);
+  };
+
+  const handleZoomIn = () => {
+    setZoom((prev) => Math.min(5, Number((prev + 0.6).toFixed(2))));
+  };
+
+  const handleZoomOut = () => {
+    setZoom((prev) => {
+      const next = Math.max(1, Number((prev - 0.6).toFixed(2)));
+      if (next === 1) {
+        setCenterOffset({ x: 0, y: 0 });
+        setFocusedOnTarget(false);
+      }
+      return next;
+    });
+  };
+
+  const markerTone =
+    verdictLevel === 'high_risk'
+      ? 'fill-red-600 stroke-red-500'
+      : verdictLevel === 'elevated'
+      ? 'fill-amber-600 stroke-amber-500'
+      : 'fill-sky-600 stroke-sky-500';
+
+  const locationLabel = [city, country].filter(Boolean).join(', ');
+
+  return (
+    <div className="flex flex-col border border-slate-200 dark:border-slate-800 rounded-lg bg-slate-50/70 dark:bg-slate-900/60 overflow-hidden">
+      <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-slate-700 dark:text-slate-300 truncate">
+            {locationLabel || 'Spatial Geolocation Plot'}
+          </p>
+          <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            {formatCoordinates(latitude, longitude)}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {projectedPoint && (
+            <button
+              type="button"
+              onClick={focusedOnTarget ? handleReset : handleFocusTarget}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Focus on target coordinates"
+            >
+              <Crosshair className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{focusedOnTarget ? 'World' : 'Focus'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleZoomIn}
+            aria-label="Zoom in map"
+            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={handleZoomOut}
+            aria-label="Zoom out map"
+            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+          >
+            <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={handleReset}
+            aria-label="Reset map view"
+            className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      <div className="relative w-full aspect-[760/390] bg-slate-100/80 dark:bg-slate-950/90 overflow-hidden select-none">
+        <svg
+          viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
+          className="w-full h-full block"
+          role="img"
+          aria-label={
+            locationLabel
+              ? `World map highlighting ${locationLabel} at ${formatCoordinates(latitude, longitude)}`
+              : 'World map showing no geolocation coordinates'
+          }
+        >
+          <g
+            style={{
+              transform: `translate(${VIEW_WIDTH / 2}px, ${VIEW_HEIGHT / 2}px) scale(${zoom}) translate(${centerOffset.x - VIEW_WIDTH / 2}px, ${centerOffset.y - VIEW_HEIGHT / 2}px)`,
+              transition: 'transform 200ms cubic-bezier(0.16, 1, 0.3, 1)',
+            }}
+          >
+            <path
+              d={graticulePath}
+              fill="none"
+              className="stroke-slate-300/60 dark:stroke-slate-800/80"
+              strokeWidth={0.5 / zoom}
+            />
+
+            {countries.map((c) => (
+              <path
+                key={c.id}
+                d={c.d}
+                className="fill-slate-200 dark:fill-slate-800/90 stroke-slate-300 dark:stroke-slate-700"
+                strokeWidth={0.55 / zoom}
+              />
+            ))}
+
+            {projectedPoint && (
+              <g transform={`translate(${projectedPoint[0]}, ${projectedPoint[1]})`}>
+                {/* Coordinate alignment axes */}
+                <line
+                  x1={-16 / zoom}
+                  x2={16 / zoom}
+                  y1={0}
+                  y2={0}
+                  className={markerTone}
+                  strokeOpacity={0.45}
+                  strokeWidth={1 / zoom}
+                />
+                <line
+                  x1={0}
+                  x2={0}
+                  y1={-16 / zoom}
+                  y2={16 / zoom}
+                  className={markerTone}
+                  strokeOpacity={0.45}
+                  strokeWidth={1 / zoom}
+                />
+                {/* Outer target ring */}
+                <circle
+                  r={11 / zoom}
+                  fill="none"
+                  className={markerTone}
+                  strokeOpacity={0.4}
+                  strokeWidth={1.5 / zoom}
+                />
+                {/* Inner crisp pin */}
+                <circle
+                  r={4.2 / zoom}
+                  className={markerTone}
+                  stroke="#ffffff"
+                  strokeWidth={1.2 / zoom}
+                />
+              </g>
+            )}
+          </g>
+        </svg>
+
+        {!projectedPoint && (
+          <div className="absolute inset-0 flex items-center justify-center bg-slate-50/75 dark:bg-slate-950/75">
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              No public geographic coordinates available for this IP address.
+            </p>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

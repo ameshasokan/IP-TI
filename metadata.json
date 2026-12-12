@@ -1,0 +1,6 @@
+{
+  "name": "Meridian TI",
+  "description": "IP Threat Intelligence workbench displaying live geolocation, open ports, vulnerabilities, DNSBL reputation, and threat intelligence reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
